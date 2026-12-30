@@ -44,7 +44,8 @@ orphanSweeper:
 
 routerKeys:
   enabled: false
-  configMapPrefix: "agentfarm-router-keys"
+  namespace: ""
+  configMapPrefix: "agentfarm-router-keys-"
   rolloutDeployment: ""
 
 externalSecrets:

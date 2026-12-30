@@ -909,13 +909,29 @@ func TestSandboxControlplaneChartDefaultValues(t *testing.T) {
 	container := dep.Spec.Template.Spec.Containers[0]
 	for _, requiredArg := range []string{
 		"--listen-addr=:8080",
+		"--metrics-addr=:9090",
 		"--token-ttl=1h",
 		"--signing-key-file=/var/run/secrets/agentfarm/signing-key/key.json",
 		"--enable-sar",
 		"--impersonate-caller",
+		"--enable-orphan-sweeper",
+		"--orphan-sweep-interval=15m",
+		"--orphan-grace-period=24h",
 	} {
 		if !slices.Contains(container.Args, requiredArg) {
 			t.Errorf("Deployment missing arg %q in %v", requiredArg, container.Args)
+		}
+	}
+	for _, forbiddenPrefix := range []string{
+		"--publish-router-keys",
+		"--router-keys-namespace=",
+		"--router-keys-prefix=",
+		"--router-deployment=",
+	} {
+		for _, arg := range container.Args {
+			if arg == forbiddenPrefix || strings.HasPrefix(arg, forbiddenPrefix) {
+				t.Errorf("Deployment must not pass router-keys arg %q when routerKeys.enabled=false", arg)
+			}
 		}
 	}
 
@@ -1071,10 +1087,13 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 
 	docs := renderChart(t, "sandbox-controlplane", "prod", "agent-sandbox-system", overrides)
 
-	// ExternalSecret must render when enabled.
+	// ExternalSecret must render with external-secrets.io/v1 when enabled.
 	esDocs := findDocsByKind(docs, "ExternalSecret")
 	if len(esDocs) != 1 {
 		t.Fatalf("expected 1 ExternalSecret when externalSecrets.enabled=true, got %d", len(esDocs))
+	}
+	if esDocs[0].APIVersion != "external-secrets.io/v1" {
+		t.Errorf("ExternalSecret apiVersion = %q, want external-secrets.io/v1", esDocs[0].APIVersion)
 	}
 	spec, _ := esDocs[0].Object["spec"].(map[string]any)
 	target, _ := spec["target"].(map[string]any)
@@ -1117,13 +1136,21 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 	assertHardenedDeployment(t, &dep)
 	args := dep.Spec.Template.Spec.Containers[0].Args
 	for _, expected := range []string{
+		"--metrics-addr=:9090",
 		"--okta-issuer=https://example.okta.com/oauth2/default",
 		"--okta-audience=api://agentfarm",
 		"--okta-client-id=0oa123456789",
 		"--okta-groups-claim=groups",
+		"--publish-router-keys",
+		"--router-keys-namespace=agent-sandbox-system",
+		"--router-keys-prefix=agentfarm-router-keys-",
+		"--router-deployment=sandbox-router",
+		"--enable-orphan-sweeper",
+		"--orphan-sweep-interval=15m",
+		"--orphan-grace-period=24h",
 	} {
 		if !slices.Contains(args, expected) {
-			t.Errorf("Deployment missing Okta arg %q in %v", expected, args)
+			t.Errorf("Deployment missing arg %q in %v", expected, args)
 		}
 	}
 	if slices.Contains(args, "--impersonate-caller") {
@@ -1134,4 +1161,39 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 	}
 
 	assertSelectorConsistency(t, docs)
+
+	// Verify disabling orphanSweeper and overriding routerKeys.namespace works cleanly.
+	disabledDocs := renderChart(t, "sandbox-controlplane", "prod", "agent-sandbox-system", map[string]any{
+		"orphanSweeper": map[string]any{
+			"enabled": false,
+		},
+		"routerKeys": map[string]any{
+			"enabled":   true,
+			"namespace": "router-ns",
+		},
+	})
+	var disabledDep appsv1.Deployment
+	if err := yaml.Unmarshal(findDocsByKind(disabledDocs, "Deployment")[0].Raw, &disabledDep); err != nil {
+		t.Fatalf("unmarshal Deployment: %v", err)
+	}
+	disabledArgs := disabledDep.Spec.Template.Spec.Containers[0].Args
+	for _, forbiddenPrefix := range []string{
+		"--enable-orphan-sweeper",
+		"--orphan-sweep-interval=",
+		"--orphan-grace-period=",
+		"--router-deployment=",
+	} {
+		for _, arg := range disabledArgs {
+			if arg == forbiddenPrefix || strings.HasPrefix(arg, forbiddenPrefix) {
+				t.Errorf("Deployment must not pass %q when disabled/unset", arg)
+			}
+		}
+	}
+	if !slices.Contains(disabledArgs, "--router-keys-namespace=router-ns") {
+		t.Errorf("Deployment missing custom --router-keys-namespace=router-ns in %v", disabledArgs)
+	}
+	disabledRoles := findDocsByKind(disabledDocs, "Role")
+	if len(disabledRoles) != 1 || disabledRoles[0].Namespace != "router-ns" {
+		t.Errorf("expected router-keys Role in custom namespace router-ns, got %+v", disabledRoles)
+	}
 }

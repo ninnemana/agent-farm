@@ -34,6 +34,7 @@ spec:
         - /sandbox-controlplane
         args:
         - --listen-addr={{ .Values.listenAddr }}
+        - --metrics-addr={{ .Values.metricsAddr }}
         - --token-ttl={{ .Values.tokenTTL }}
         {{- if .Values.signingKey.existingSecret }}
         - --signing-key-file=/var/run/secrets/agentfarm/signing-key/{{ .Values.signingKey.secretKey | default "key.json" }}
@@ -63,6 +64,19 @@ spec:
         {{- end }}
         {{- if .Values.impersonateCaller }}
         - --impersonate-caller
+        {{- end }}
+        {{- if .Values.orphanSweeper.enabled }}
+        - --enable-orphan-sweeper
+        - --orphan-sweep-interval={{ .Values.orphanSweeper.interval }}
+        - --orphan-grace-period={{ .Values.orphanSweeper.minAge }}
+        {{- end }}
+        {{- if .Values.routerKeys.enabled }}
+        - --publish-router-keys
+        - --router-keys-namespace={{ .Values.routerKeys.namespace | default .Release.Namespace }}
+        - --router-keys-prefix={{ .Values.routerKeys.configMapPrefix }}
+        {{- if .Values.routerKeys.rolloutDeployment }}
+        - --router-deployment={{ .Values.routerKeys.rolloutDeployment }}
+        {{- end }}
         {{- end }}
         {{- range .Values.extraArgs }}
         - {{ . | quote }}

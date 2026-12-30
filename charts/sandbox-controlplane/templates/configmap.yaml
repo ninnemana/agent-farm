@@ -14,5 +14,6 @@ data:
   orphanSweeperInterval: {{ .Values.orphanSweeper.interval | quote }}
   orphanSweeperMinAge: {{ .Values.orphanSweeper.minAge | quote }}
   routerKeysEnabled: {{ .Values.routerKeys.enabled | quote }}
+  routerKeysNamespace: {{ .Values.routerKeys.namespace | default .Release.Namespace | quote }}
   routerKeysConfigMapPrefix: {{ .Values.routerKeys.configMapPrefix | quote }}
   routerKeysRolloutDeployment: {{ .Values.routerKeys.rolloutDeployment | quote }}
