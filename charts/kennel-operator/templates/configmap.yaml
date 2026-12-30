@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kennel-operator.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kennel-operator.labels" . | nindent 4 }}
+data:
+  allowedImagePrefixes: {{ join "," .Values.webhook.allowedImagePrefixes | quote }}
+  gatewayMCPRoles: {{ toJson .Values.webhook.gatewayMCPRoles | quote }}
+  llmNamespace: {{ .Values.llmNamespace | quote }}

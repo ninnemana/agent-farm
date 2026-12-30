@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+data:
+  listenAddr: {{ .Values.listenAddr | quote }}
+  metricsAddr: {{ .Values.metricsAddr | quote }}
+  tokenTTL: {{ .Values.tokenTTL | quote }}
+  oktaGroupsClaim: {{ .Values.okta.groupsClaim | quote }}
+  orphanSweeperEnabled: {{ .Values.orphanSweeper.enabled | quote }}
+  orphanSweeperInterval: {{ .Values.orphanSweeper.interval | quote }}
+  orphanSweeperMinAge: {{ .Values.orphanSweeper.minAge | quote }}
+  routerKeysEnabled: {{ .Values.routerKeys.enabled | quote }}
+  routerKeysNamespace: {{ .Values.routerKeys.namespace | default .Release.Namespace | quote }}
+  routerKeysConfigMapPrefix: {{ .Values.routerKeys.configMapPrefix | quote }}
+  routerKeysRolloutDeployment: {{ .Values.routerKeys.rolloutDeployment | quote }}

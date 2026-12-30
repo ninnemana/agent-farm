@@ -1,0 +1,158 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kennel-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kennel-operator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "kennel-operator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kennel-operator.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "kennel-operator.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+      - name: manager
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command:
+        - /manager
+        args:
+        {{- if .Values.leaderElect }}
+        - --leader-elect
+        {{- end }}
+        - --health-probe-bind-address={{ .Values.healthProbeBindAddress }}
+        - --metrics-bind-address={{ .Values.metricsBindAddress }}
+        {{- if .Values.llmNamespace }}
+        - --llm-namespace={{ .Values.llmNamespace }}
+        {{- end }}
+        {{- if .Values.enableESO }}
+        - --enable-eso
+        {{- end }}
+        {{- if .Values.enableProvisioning }}
+        - --enable-provisioning
+        {{- end }}
+        {{- if .Values.enableTenantRBAC }}
+        - --enable-tenant-rbac
+        {{- end }}
+        {{- if .Values.enableInternalNetworkPolicy }}
+        - --enable-internal-network-policy
+        {{- end }}
+        {{- if .Values.ciliumEgressHosts }}
+        - --cilium-egress-hosts={{ join "," .Values.ciliumEgressHosts }}
+        {{- end }}
+        {{- if .Values.presetsDB.existingSecret }}
+        - --presets-db-url-file=/var/run/secrets/agentfarm/presets-db/{{ .Values.presetsDB.secretKey | default "url" }}
+        {{- if .Values.presetsDB.driver }}
+        - --presets-db-driver={{ .Values.presetsDB.driver }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.webhook.enabled }}
+        - --webhook-cert-dir=/tmp/k8s-webhook-server/serving-certs
+        {{- end }}
+        {{- range .Values.extraArgs }}
+        - {{ . | quote }}
+        {{- end }}
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        {{- if .Values.webhook.enabled }}
+        - name: AGENTFARM_ALLOWED_IMAGE_PREFIXES
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "kennel-operator.fullname" . }}-config
+              key: allowedImagePrefixes
+        - name: AGENTFARM_GATEWAY_MCP_ROLES
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "kennel-operator.fullname" . }}-config
+              key: gatewayMCPRoles
+        {{- if .Values.webhook.operatorUsername }}
+        - name: AGENTFARM_OPERATOR_USERNAME
+          value: {{ .Values.webhook.operatorUsername | quote }}
+        {{- end }}
+        {{- end }}
+        securityContext:
+          {{- toYaml .Values.securityContext | nindent 10 }}
+        ports:
+        - containerPort: 8080
+          name: metrics
+          protocol: TCP
+        {{- if .Values.webhook.enabled }}
+        - containerPort: {{ .Values.webhook.port | default 9443 }}
+          name: webhook-server
+          protocol: TCP
+        {{- end }}
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        {{- if or .Values.webhook.enabled .Values.presetsDB.existingSecret }}
+        volumeMounts:
+        {{- if .Values.webhook.enabled }}
+        - name: webhook-cert
+          mountPath: /tmp/k8s-webhook-server/serving-certs
+          readOnly: true
+        {{- end }}
+        {{- if .Values.presetsDB.existingSecret }}
+        - name: presets-db
+          mountPath: /var/run/secrets/agentfarm/presets-db
+          readOnly: true
+        {{- end }}
+        {{- end }}
+      {{- if or .Values.webhook.enabled .Values.presetsDB.existingSecret }}
+      volumes:
+      {{- if .Values.webhook.enabled }}
+      - name: webhook-cert
+        secret:
+          secretName: {{ .Values.webhook.certSecretName }}
+      {{- end }}
+      {{- if .Values.presetsDB.existingSecret }}
+      - name: presets-db
+        secret:
+          secretName: {{ .Values.presetsDB.existingSecret }}
+      {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

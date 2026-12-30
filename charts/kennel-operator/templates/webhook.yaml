@@ -1,0 +1,69 @@
+{{- if .Values.webhook.enabled }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ include "kennel-operator.fullname" . }}-validating-webhook-configuration
+  labels:
+    {{- include "kennel-operator.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Values.webhook.certManagerInjectCAFrom | default (printf "%s/%s-serving-cert" .Release.Namespace (include "kennel-operator.fullname" .)) | quote }}
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: {{ include "kennel-operator.fullname" . }}-webhook
+      namespace: {{ .Release.Namespace }}
+      path: /validate-control-plane-agentfarm-dev-v1alpha1-kennel
+      port: {{ .Values.service.webhookPort }}
+  failurePolicy: Fail
+  name: security.kennel.agentfarm.dev
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+      - kube-system
+      - agent-sandbox-system
+  rules:
+  - apiGroups:
+    - control-plane.agentfarm.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - kennels
+  sideEffects: None
+  timeoutSeconds: 10
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: {{ include "kennel-operator.fullname" . }}-webhook
+      namespace: {{ .Release.Namespace }}
+      path: /advise-control-plane-agentfarm-dev-v1alpha1-kennel
+      port: {{ .Values.service.webhookPort }}
+  failurePolicy: Ignore
+  name: advisory.kennel.agentfarm.dev
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+      - kube-system
+      - agent-sandbox-system
+  rules:
+  - apiGroups:
+    - control-plane.agentfarm.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - kennels
+  sideEffects: None
+  timeoutSeconds: 10
+{{- end }}

@@ -1,0 +1,62 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sandbox-controlplane.selectorLabels" . | nindent 6 }}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - ports:
+    - protocol: TCP
+      port: {{ .Values.service.targetPort | default 8080 }}
+    {{- with .Values.networkPolicy.ingressFrom }}
+    from:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  - ports:
+    - protocol: TCP
+      port: {{ .Values.service.metricsTargetPort | default 9090 }}
+    {{- with .Values.networkPolicy.metricsFrom }}
+    from:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  - ports:
+    - protocol: TCP
+      port: {{ .Values.networkPolicy.kubeAPIPort | default 6443 }}
+    {{- if .Values.networkPolicy.kubeAPICIDR }}
+    to:
+    - ipBlock:
+        cidr: {{ .Values.networkPolicy.kubeAPICIDR | quote }}
+    {{- end }}
+  - ports:
+    - protocol: TCP
+      port: 443
+    {{- if .Values.networkPolicy.httpsEgressCIDRs }}
+    to:
+    {{- range .Values.networkPolicy.httpsEgressCIDRs }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
+    {{- end }}
+{{- end }}

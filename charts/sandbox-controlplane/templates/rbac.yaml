@@ -1,0 +1,110 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - control-plane.agentfarm.dev
+  resources:
+  - users
+  - kennels
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+  {{- if .Values.orphanSweeper.enabled }}
+  - delete
+  {{- end }}
+{{- if .Values.enableSAR }}
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+{{- end }}
+{{- if .Values.impersonateCaller }}
+- apiGroups:
+  - ""
+  resources:
+  - users
+  - groups
+  verbs:
+  - impersonate
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "sandbox-controlplane.fullname" . }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "sandbox-controlplane.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}-router-keys
+  namespace: {{ .Values.routerKeys.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- if .Values.routerKeys.rolloutDeployment }}
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  resourceNames:
+  - {{ .Values.routerKeys.rolloutDeployment | quote }}
+  verbs:
+  - get
+  - patch
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sandbox-controlplane.fullname" . }}-router-keys
+  namespace: {{ .Values.routerKeys.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "sandbox-controlplane.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "sandbox-controlplane.fullname" . }}-router-keys
+subjects:
+- kind: ServiceAccount
+  name: {{ include "sandbox-controlplane.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
