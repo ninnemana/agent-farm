@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 
@@ -31,6 +32,8 @@ func main() {
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
 	flag.Parse()
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logging)))
+	logger := ctrl.Log.WithName("setup")
 	if *egressHosts != "" {
 		options.CiliumEgressHosts = strings.Split(*egressHosts, ",")
 	}
@@ -43,13 +46,16 @@ func main() {
 		}
 		if rawRoles := strings.TrimSpace(os.Getenv("AGENTFARM_GATEWAY_MCP_ROLES")); rawRoles != "" {
 			if err := json.Unmarshal([]byte(rawRoles), &options.GatewayMCPRoles); err != nil {
-				ctrl.Log.WithName("setup").Error(err, "Parse AGENTFARM_GATEWAY_MCP_ROLES")
+				logger.Error(err, "Parse AGENTFARM_GATEWAY_MCP_ROLES")
 				os.Exit(1)
 			}
 		}
+		if opUser := strings.TrimSpace(os.Getenv("AGENTFARM_OPERATOR_USERNAME")); opUser != "" {
+			options.OperatorUsername = opUser
+		} else if ns, sa := strings.TrimSpace(os.Getenv("POD_NAMESPACE")), strings.TrimSpace(os.Getenv("POD_SERVICE_ACCOUNT")); ns != "" && sa != "" {
+			options.OperatorUsername = fmt.Sprintf("system:serviceaccount:%s:%s", ns, sa)
+		}
 	}
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logging)))
-	logger := ctrl.Log.WithName("setup")
 
 	dbURL, err := presets.LoadDBURLFromFileOrEnv(*presetsDBURLFile)
 	if err != nil {

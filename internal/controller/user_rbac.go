@@ -10,7 +10,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,6 +43,7 @@ const (
 
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods;pods/log,verbs=get;list;watch
 
 func (r *UserReconciler) ensureUserFinalizer(ctx context.Context, user *agentfarmv1alpha1.User) (bool, error) {
 	if controllerutil.ContainsFinalizer(user, UserFinalizer) {
@@ -59,37 +62,40 @@ func (r *UserReconciler) reconcileUserDelete(ctx context.Context, user *agentfar
 	if user.Annotations[ForceAnnotation] == "true" {
 		logger.Info("Force deletion enabled on User; skipping namespace cleanup", "skippedNamespace", user.Name)
 	} else {
-		// 1. Delete all Kennels in the user namespace so their finalizers run first.
-		kennels := &agentfarmv1alpha1.KennelList{}
-		if err := r.List(ctx, kennels, client.InNamespace(user.Name)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("list Kennels for User deletion: %w", err)
-		}
-		if len(kennels.Items) > 0 {
-			for i := range kennels.Items {
-				k := &kennels.Items[i]
-				if k.DeletionTimestamp.IsZero() {
-					if err := r.Delete(ctx, k); err != nil && !apierrors.IsNotFound(err) {
-						return ctrl.Result{}, fmt.Errorf("delete Kennel %s/%s: %w", k.Namespace, k.Name, err)
-					}
-				}
-			}
-			logger.Info("Waiting for Kennels to finalize before deleting User namespace", "remaining", len(kennels.Items))
-			return ctrl.Result{RequeueAfter: r.retryDelay()}, nil
-		}
-
-		// 2. Delete the owned namespace if present.
+		// 1. Verify the User actually owns the namespace before touching any Kennels or the Namespace.
 		ns := &corev1.Namespace{}
 		err := r.Get(ctx, client.ObjectKey{Name: user.Name}, ns)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get User namespace %s for deletion: %w", user.Name, err)
 		}
 		if err == nil && controlledBy(ns, user, "User") {
+			// 2. Delete all Kennels in the owned namespace so their finalizers run first.
+			kennels := &agentfarmv1alpha1.KennelList{}
+			if err := r.List(ctx, kennels, client.InNamespace(user.Name)); err != nil {
+				return ctrl.Result{}, fmt.Errorf("list Kennels for User deletion: %w", err)
+			}
+			if len(kennels.Items) > 0 {
+				for i := range kennels.Items {
+					k := &kennels.Items[i]
+					if k.DeletionTimestamp.IsZero() {
+						if err := r.Delete(ctx, k); err != nil && !apierrors.IsNotFound(err) {
+							return ctrl.Result{}, fmt.Errorf("delete Kennel %s/%s: %w", k.Namespace, k.Name, err)
+						}
+					}
+				}
+				r.recordUserFinalizerTimeout(ctx, user, fmt.Sprintf("waiting for %d Kennel(s) to finish deleting", len(kennels.Items)))
+				logger.Info("Waiting for Kennels to finalize before deleting User namespace", "remaining", len(kennels.Items))
+				return ctrl.Result{RequeueAfter: r.retryDelay()}, nil
+			}
+
+			// 3. Delete the owned namespace once all Kennels are gone.
 			if ns.DeletionTimestamp.IsZero() {
 				uid, rv := ns.UID, ns.ResourceVersion
 				if err := r.Delete(ctx, ns, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
 					return ctrl.Result{}, fmt.Errorf("delete User namespace %s: %w", user.Name, err)
 				}
 			}
+			r.recordUserFinalizerTimeout(ctx, user, fmt.Sprintf("waiting for namespace %s deletion to complete", user.Name))
 			logger.Info("Waiting for User namespace deletion to complete", "namespace", user.Name)
 			return ctrl.Result{RequeueAfter: r.retryDelay()}, nil
 		}
@@ -238,6 +244,24 @@ func (r *UserReconciler) llmNamespace() string {
 		return r.LLMNamespace
 	}
 	return LLMNamespace
+}
+
+func (r *UserReconciler) recordUserFinalizerTimeout(ctx context.Context, user *agentfarmv1alpha1.User, detail string) {
+	now := time.Now()
+	if r.now != nil {
+		now = r.now()
+	}
+	if user.DeletionTimestamp == nil || now.Sub(user.DeletionTimestamp.Time) <= finalizerTimeout {
+		return
+	}
+	before := user.Status.DeepCopy()
+	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: user.Generation,
+		Reason: "FinalizerTimeout", Message: fmt.Sprintf("Cleanup did not complete within %s: %s", finalizerTimeout, detail),
+	})
+	if !apiequality.Semantic.DeepEqual(*before, user.Status) {
+		_ = r.Status().Update(ctx, user)
+	}
 }
 
 func (r *UserReconciler) retryDelay() time.Duration {

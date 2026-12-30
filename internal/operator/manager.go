@@ -31,6 +31,7 @@ type Options struct {
 	Webhook                     *webhook.Options
 	AllowedImagePrefixes        []string
 	GatewayMCPRoles             map[string][]string
+	OperatorUsername            string
 	CiliumEgressHosts           []string
 	EnableESO                   bool
 	EnableProvisioning          bool
@@ -118,7 +119,7 @@ func NewManager(cfg *rest.Config, options Options) (ctrl.Manager, error) {
 		decoder := admission.NewDecoder(scheme)
 		server := mgr.GetWebhookServer()
 		server.Register(kennelwebhook.SecurityPath, &admission.Webhook{Handler: kennelwebhook.Security{
-			Reader: mgr.GetAPIReader(), Decoder: decoder, AllowedImagePrefixes: options.AllowedImagePrefixes, GatewayMCPRoles: options.GatewayMCPRoles,
+			Reader: mgr.GetAPIReader(), Decoder: decoder, AllowedImagePrefixes: options.AllowedImagePrefixes, GatewayMCPRoles: options.GatewayMCPRoles, OperatorUsername: options.OperatorUsername,
 		}})
 		server.Register(kennelwebhook.AdvisoryPath, &admission.Webhook{Handler: kennelwebhook.Advisory{Decoder: decoder}})
 		if err := mgr.AddReadyzCheck("webhook", server.StartedChecker()); err != nil {

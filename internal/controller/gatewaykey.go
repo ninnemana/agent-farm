@@ -43,19 +43,19 @@ const (
 	// ForceAnnotation bypasses cleanup on deletion and logs skipped resources (admin-only).
 	ForceAnnotation = "agentfarm.dev/force"
 
-	ownerAnnotation          = "agentfarm.dev/owner"
-	teamAnnotation           = "agentfarm.dev/team"
-	kennelNamespaceLabel     = "agentfarm.dev/kennel-namespace"
-	kennelNameLabel          = "agentfarm.dev/kennel-name"
-	kennelUIDLabel           = "agentfarm.dev/kennel-uid"
-	defaultGatewayKeyModels  = "*"
-	defaultGatewayKeyKind    = "sandbox"
-	gatewayKeyEntropyBytes   = 32
+	ownerAnnotation         = "agentfarm.dev/owner"
+	teamAnnotation          = "agentfarm.dev/team"
+	kennelNamespaceLabel    = "agentfarm.dev/kennel-namespace"
+	kennelNameLabel         = "agentfarm.dev/kennel-name"
+	kennelUIDLabel          = "agentfarm.dev/kennel-uid"
+	defaultGatewayKeyModels = "*"
+	defaultGatewayKeyKind   = "sandbox"
+	gatewayKeyEntropyBytes  = 32
 )
 
 var errGatewayKeyOwnership = errors.New("gateway key resource is not owned by this Kennel")
 
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;patch;delete
 
 func (r *KennelReconciler) llmNamespace() string {
 	if r.LLMNamespace != "" {
@@ -146,7 +146,7 @@ func (r *KennelReconciler) ensureGatewayKey(ctx context.Context, kennel *agentfa
 	if err != nil && !create {
 		return credentialsOutcome{}, fmt.Errorf("get gateway-key ConfigMap %s: %w", cmKey, err)
 	}
-	if !create && cm.Labels[kennelUIDLabel] != string(kennel.UID) {
+	if !create && (kennel.UID == "" || cm.Labels[kennelUIDLabel] != string(kennel.UID)) {
 		kennel.Status.GatewayKeySecretRef = &corev1.LocalObjectReference{Name: secretName}
 		kennel.Status.GatewayKeyConfigMapRef = nil
 		return credentialsOutcome{}, fmt.Errorf("%s: %w", cmKey, errGatewayKeyOwnership)
@@ -298,7 +298,7 @@ func (r *KennelReconciler) deleteGatewayKey(ctx context.Context, kennel *agentfa
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("get gateway-key ConfigMap for cleanup: %w", err)
 		}
-	} else if cm.Labels[kennelUIDLabel] == string(kennel.UID) && cm.DeletionTimestamp.IsZero() {
+	} else if kennel.UID != "" && cm.Labels[kennelUIDLabel] == string(kennel.UID) && cm.DeletionTimestamp.IsZero() {
 		uid, rv := cm.UID, cm.ResourceVersion
 		if err := r.Delete(ctx, cm, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete gateway-key ConfigMap: %w", err)

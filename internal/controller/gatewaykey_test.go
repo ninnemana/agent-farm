@@ -227,3 +227,31 @@ func TestKennelForceDeleteBypassesCleanup(t *testing.T) {
 		t.Fatalf("expected force deletion to skip llm ConfigMap cleanup, got %v", err)
 	}
 }
+
+func TestGatewayKeyEmptyUIDDoesNotAdoptOrDeleteUnlabeledConfigMap(t *testing.T) {
+	ctx := t.Context()
+	user := testUser()
+	llmNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: LLMNamespace}}
+	kennel := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "work", Namespace: user.Name}, // empty UID
+		Spec:       agentfarmv1alpha1.KennelSpec{Owner: user.Spec.Subject, Profile: "profile"},
+	}
+	unlabeledCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: LLMNamespace,
+			Name:      gatewayKeyConfigMapName(kennel.Namespace, kennel.Name),
+		},
+	}
+	c := testClient(t, user, llmNS, kennel, unlabeledCM)
+	r := &KennelReconciler{Client: c}
+
+	if _, err := r.ensureGatewayKey(ctx, kennel, user); err == nil {
+		t.Fatal("expected ownership conflict when Kennel UID is empty and ConfigMap exists")
+	}
+	if err := r.deleteGatewayKey(ctx, kennel); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(unlabeledCM), unlabeledCM); err != nil {
+		t.Fatalf("unlabeled llm ConfigMap must not be deleted by empty-UID Kennel: %v", err)
+	}
+}

@@ -74,6 +74,7 @@ func startManager(t *testing.T, withWebhook bool, ciliumCRD string) (context.Con
 		serving := environment.WebhookInstallOptions
 		options.Webhook = &webhook.Options{Host: serving.LocalServingHost, Port: serving.LocalServingPort, CertDir: serving.LocalServingCertDir}
 		options.AllowedImagePrefixes = []string{"example.org/"}
+		options.OperatorUsername = "admin"
 	}
 	mgr, err := NewManager(cfg, options)
 	if err != nil {
@@ -236,13 +237,30 @@ func TestManagerServesKennelAdmission(t *testing.T) {
 	if err := tenant.Create(ctx, kennel); err != nil {
 		t.Fatal(err)
 	}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(kennel), kennel); err != nil {
-		t.Fatal(err)
-	}
+	// Verify KennelReconciler can add KennelFinalizer through the live fail-closed security webhook.
+	await(t, ctx, func(ctx context.Context) (bool, error) {
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(kennel), kennel); err != nil {
+			return false, err
+		}
+		for _, f := range kennel.Finalizers {
+			if f == controller.KennelFinalizer {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
 	kennel.Spec.ShutdownTime = &past
 	if err := tenant.Update(ctx, kennel, client.DryRunAll); err != nil {
 		t.Fatalf("expected an update with a past deadline to be admitted, got %v", err)
 	}
+	// Verify KennelReconciler can also remove KennelFinalizer on deletion through the live webhook.
+	if err := admin.Delete(ctx, kennel); err != nil {
+		t.Fatal(err)
+	}
+	await(t, ctx, func(ctx context.Context) (bool, error) {
+		err := reader.Get(ctx, client.ObjectKeyFromObject(kennel), kennel)
+		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+	})
 }
 
 func TestManagerReconcilesCiliumPolicy(t *testing.T) {

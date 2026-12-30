@@ -42,6 +42,7 @@ const (
 var errSandboxOwnership = errors.New("sandbox is not controlled by this Kennel")
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=control-plane.agentfarm.dev,resources=kennels/finalizers,verbs=update
 
 func (r *KennelReconciler) reconcileSandbox(
 	ctx context.Context,

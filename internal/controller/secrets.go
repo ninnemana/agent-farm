@@ -44,7 +44,8 @@ var (
 	secretStoreGVK    = schema.GroupVersionKind{Group: "external-secrets.io", Version: "v1", Kind: "SecretStore"}
 	externalSecretGVK = schema.GroupVersionKind{Group: "external-secrets.io", Version: "v1", Kind: "ExternalSecret"}
 
-	errCredentialsOwnership = errors.New("credentials resource is not controlled by this Kennel")
+	errCredentialsOwnership     = errors.New("credentials resource is not controlled by this Kennel")
+	errInvalidCredentialsSource = errors.New("credentials backendPath and non-default secretRef cannot be set on Kennel")
 )
 
 type credentialsOutcome struct {
@@ -54,7 +55,7 @@ type credentialsOutcome struct {
 	requeue bool
 }
 
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;patch;delete
 // +kubebuilder:rbac:groups=external-secrets.io,resources=secretstores,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=external-secrets.io,resources=externalsecrets,verbs=get;list;watch;create;patch;delete
 
@@ -79,9 +80,6 @@ func externalSecretNameForKennel(kennelName string) string {
 }
 
 func credentialsBackendPath(kennel *agentfarmv1alpha1.Kennel, user *agentfarmv1alpha1.User) string {
-	if kennel.Spec.Credentials != nil && kennel.Spec.Credentials.BackendPath != "" {
-		return kennel.Spec.Credentials.BackendPath
-	}
 	hash := strings.TrimPrefix(kennel.Namespace, "u-")
 	team := strings.ToLower(strings.TrimSpace(user.Spec.Team))
 	if team == "" {
@@ -164,10 +162,13 @@ func (r *KennelReconciler) ensureExternalSecret(ctx context.Context, kennel *age
 		}, nil
 	}
 
-	secretRef := kennel.Spec.Credentials.SecretRef
-	if secretRef == "" {
-		secretRef = DefaultSecretStoreName
+	if kennel.Spec.Credentials.BackendPath != "" ||
+		(kennel.Spec.Credentials.SecretRef != "" && kennel.Spec.Credentials.SecretRef != DefaultSecretStoreName) {
+		kennel.Status.CredentialsSecretRef = nil
+		return credentialsOutcome{}, errInvalidCredentialsSource
 	}
+
+	secretRef := DefaultSecretStoreName
 	backendPath := credentialsBackendPath(kennel, user)
 	esName := externalSecretNameForKennel(kennel.Name)
 	es := externalSecretObject(kennel.Namespace, esName)

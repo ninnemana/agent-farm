@@ -137,6 +137,8 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		reason := "ExternalSecretFailed"
 		if errors.Is(err, errCredentialsOwnership) {
 			reason = "CredentialsOwnershipConflict"
+		} else if errors.Is(err, errInvalidCredentialsSource) {
+			reason = "InvalidCredentialsSource"
 		}
 		logger.Error(err, "ExternalSecret reconciliation failed", "reason", reason)
 		meta.SetStatusCondition(&kennel.Status.Conditions, metav1.Condition{
@@ -242,6 +244,7 @@ func (r *KennelReconciler) reconcileDelete(ctx context.Context, kennel *agentfar
 			"skippedConfigMap", fmt.Sprintf("%s/%s", r.llmNamespace(), gatewayKeyConfigMapName(kennel.Namespace, kennel.Name)),
 			"skippedSecret", gatewayKeySecretName(kennel.Name),
 			"skippedExternalSecret", externalSecretNameForKennel(kennel.Name),
+			"skippedPresetsConfigMap", presetsConfigMapName(kennel.Name),
 		)
 	} else {
 		cleanupErr := errors.Join(

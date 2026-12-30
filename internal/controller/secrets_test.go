@@ -277,3 +277,52 @@ func TestKennelExternalSecretDisabledOrConflict(t *testing.T) {
 		t.Fatalf("foreign ExternalSecret should not be deleted: %v", err)
 	}
 }
+
+func TestKennelRejectsTenantCredentialsSourceOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		creds *agentfarmv1alpha1.CredentialsSpec
+	}{
+		{
+			name:  "custom backendPath",
+			creds: &agentfarmv1alpha1.CredentialsSpec{BackendPath: "teams/other/users/victim/mcp"},
+		},
+		{
+			name:  "custom secretRef",
+			creds: &agentfarmv1alpha1.CredentialsSpec{SecretRef: "other-secret-store"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			user := testUser()
+			llmNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: LLMNamespace}}
+			kennel := &agentfarmv1alpha1.Kennel{
+				ObjectMeta: metav1.ObjectMeta{Name: "work", Namespace: user.Name, UID: "kennel-uid", Generation: 1},
+				Spec: agentfarmv1alpha1.KennelSpec{
+					Owner:       user.Spec.Subject,
+					Profile:     "profile",
+					Credentials: tc.creds,
+				},
+			}
+			c := testClient(t, user, llmNS, kennel)
+			r := &KennelReconciler{Client: c, EnableESO: true}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kennel)}); err == nil {
+				t.Fatal("expected error rejecting tenant-supplied credentials source")
+			}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(kennel), kennel); err != nil {
+				t.Fatal(err)
+			}
+			cond := meta.FindStatusCondition(kennel.Status.Conditions, CredentialsSyncedCondition)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "InvalidCredentialsSource" {
+				t.Fatalf("expected InvalidCredentialsSource condition, got %+v", cond)
+			}
+			if kennel.Status.Phase != agentfarmv1alpha1.KennelPhaseFailed {
+				t.Fatalf("expected Failed phase, got %s", kennel.Status.Phase)
+			}
+			es := externalSecretObject(kennel.Namespace, externalSecretNameForKennel(kennel.Name))
+			if err := c.Get(ctx, client.ObjectKeyFromObject(es), es); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected no ExternalSecret to be created, got %v", err)
+			}
+		})
+	}
+}

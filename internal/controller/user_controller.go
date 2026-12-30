@@ -40,9 +40,10 @@ type UserReconciler struct {
 	EnableInternalNetworkPolicy bool
 	LLMNamespace                string
 	PendingRetry                time.Duration
+	now                         func() time.Time
 }
 
-// +kubebuilder:rbac:groups=control-plane.agentfarm.dev,resources=users,verbs=get;list;watch
+// +kubebuilder:rbac:groups=control-plane.agentfarm.dev,resources=users,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=control-plane.agentfarm.dev,resources=users/status,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;limitranges,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch

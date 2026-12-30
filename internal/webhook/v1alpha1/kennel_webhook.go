@@ -35,6 +35,7 @@ type Security struct {
 	Decoder              admission.Decoder
 	AllowedImagePrefixes []string
 	GatewayMCPRoles      map[string][]string
+	OperatorUsername     string
 }
 
 func (s Security) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -43,29 +44,43 @@ func (s Security) Handle(ctx context.Context, req admission.Request) admission.R
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	subject := req.UserInfo.Username
+	var old *agentfarmv1alpha1.Kennel
+	if req.Operation == admissionv1.Update {
+		old = &agentfarmv1alpha1.Kennel{}
+		if err := s.Decoder.DecodeRaw(req.OldObject, old); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if s.OperatorUsername != "" && subject == s.OperatorUsername && isOperatorFinalizerOnlyUpdate(old, kennel) {
+			return admission.Allowed("")
+		}
+	}
 	if subject == "" || strings.HasPrefix(subject, "system:") || kennel.Spec.Owner != subject ||
 		req.Namespace != identity.NamespaceForSubject(subject) || kennel.Namespace != req.Namespace {
 		return admission.Denied("Kennel owner and namespace must match the authenticated subject")
 	}
 	var expiryOnly bool
 	if req.Operation == admissionv1.Update {
-		old := &agentfarmv1alpha1.Kennel{}
-		if err := s.Decoder.DecodeRaw(req.OldObject, old); err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
-		}
 		if old.Spec.Owner != subject {
 			return admission.Denied("Kennel ownership cannot change")
 		}
 		if !apiequality.Semantic.DeepEqual(old.OwnerReferences, kennel.OwnerReferences) || !apiequality.Semantic.DeepEqual(old.Finalizers, kennel.Finalizers) {
 			return admission.Denied("Tenants cannot change Kennel owner references or finalizers")
 		}
+		if old.Annotations[controller.ForceAnnotation] != kennel.Annotations[controller.ForceAnnotation] {
+			return admission.Denied("Tenants cannot change the force-delete annotation")
+		}
 		if old.Spec.DeletionPolicy != kennel.Spec.DeletionPolicy || !old.Spec.ShutdownTime.Equal(kennel.Spec.ShutdownTime) {
 			old.Spec.DeletionPolicy = kennel.Spec.DeletionPolicy
 			old.Spec.ShutdownTime = kennel.Spec.ShutdownTime
 			expiryOnly = apiequality.Semantic.DeepEqual(old.Spec, kennel.Spec)
 		}
-	} else if len(kennel.OwnerReferences) != 0 || len(kennel.Finalizers) != 0 {
-		return admission.Denied("Tenants cannot set Kennel owner references or finalizers")
+	} else {
+		if len(kennel.OwnerReferences) != 0 || len(kennel.Finalizers) != 0 {
+			return admission.Denied("Tenants cannot set Kennel owner references or finalizers")
+		}
+		if kennel.Annotations[controller.ForceAnnotation] != "" {
+			return admission.Denied("Tenants cannot set the force-delete annotation")
+		}
 	}
 	user := &agentfarmv1alpha1.User{}
 	if err := s.Reader.Get(ctx, client.ObjectKey{Name: req.Namespace}, user); err != nil {
@@ -154,7 +169,7 @@ func (s Security) validateProfile(kennel *agentfarmv1alpha1.Kennel, template *ex
 		if len(overrides.Resources.Claims) != 0 {
 			return fmt.Errorf("resource claims cannot be overridden")
 		}
-		if err := resourceBounds(overrides.Resources); err != nil {
+		if err := overrideResourceBounds(overrides.Resources); err != nil {
 			return err
 		}
 	}
@@ -190,12 +205,39 @@ func (s Security) validateProfile(kennel *agentfarmv1alpha1.Kennel, template *ex
 }
 
 func (s Security) imageAllowed(image string) bool {
+	if strings.ContainsAny(image, " \t\r\n") {
+		return false
+	}
 	for _, prefix := range s.AllowedImagePrefixes {
 		if strings.HasSuffix(prefix, "/") && len(image) > len(prefix) && strings.HasPrefix(image, prefix) {
+			rest := image[len(prefix):]
+			if strings.ContainsAny(rest[:1], "/:@.") || strings.Contains(rest, "..") {
+				return false
+			}
 			return true
 		}
 	}
 	return false
+}
+
+func isOperatorFinalizerOnlyUpdate(old, current *agentfarmv1alpha1.Kennel) bool {
+	if !apiequality.Semantic.DeepEqual(old.Spec, current.Spec) ||
+		!apiequality.Semantic.DeepEqual(old.OwnerReferences, current.OwnerReferences) ||
+		!apiequality.Semantic.DeepEqual(old.Labels, current.Labels) ||
+		!apiequality.Semantic.DeepEqual(old.Annotations, current.Annotations) {
+		return false
+	}
+	return slices.Equal(withoutKennelFinalizer(old.Finalizers), withoutKennelFinalizer(current.Finalizers))
+}
+
+func withoutKennelFinalizer(finalizers []string) []string {
+	out := make([]string, 0, len(finalizers))
+	for _, f := range finalizers {
+		if f != controller.KennelFinalizer {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 var (
@@ -207,6 +249,26 @@ var (
 
 func withinBounds(quantity *resource.Quantity, max resource.Quantity) bool {
 	return quantity == nil || (quantity.Sign() > 0 && quantity.Cmp(max) <= 0)
+}
+
+func overrideResourceBounds(resources *corev1.ResourceRequirements) error {
+	for _, list := range []corev1.ResourceList{resources.Requests, resources.Limits} {
+		for name, quantity := range list {
+			switch name {
+			case corev1.ResourceCPU:
+				if !withinBounds(&quantity, maxCPU) {
+					return fmt.Errorf("CPU must be positive and at most 4 cores")
+				}
+			case corev1.ResourceMemory:
+				if !withinBounds(&quantity, maxMemory) {
+					return fmt.Errorf("memory must be positive and at most 8Gi")
+				}
+			default:
+				return fmt.Errorf("resource %q cannot be overridden", name)
+			}
+		}
+	}
+	return nil
 }
 
 func resourceBounds(resources *corev1.ResourceRequirements) error {

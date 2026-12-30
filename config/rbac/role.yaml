@@ -8,15 +8,12 @@ rules:
   - ""
   resources:
   - configmaps
-  - namespaces
   - secrets
   verbs:
   - create
   - delete
   - get
-  - list
   - patch
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -27,6 +24,26 @@ rules:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  - pods/log
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - agents.x-k8s.io
@@ -65,6 +82,7 @@ rules:
 - apiGroups:
   - control-plane.agentfarm.dev
   resources:
+  - kennels/finalizers
   - kennels/status
   - users/status
   verbs:
@@ -76,6 +94,7 @@ rules:
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - events.k8s.io
