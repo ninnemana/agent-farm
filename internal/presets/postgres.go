@@ -273,7 +273,7 @@ func extractSecrets(dbURL string) []string {
 			if colonIdx := strings.Index(userinfo, ":"); colonIdx != -1 {
 				rawPass := userinfo[colonIdx+1:]
 				add(rawPass)
-				if unescaped, err := url.QueryUnescape(rawPass); err == nil {
+				if unescaped, err := url.PathUnescape(rawPass); err == nil {
 					add(unescaped)
 				}
 			}
@@ -284,6 +284,10 @@ func extractSecrets(dbURL string) []string {
 	for _, match := range dsnPasswordPattern.FindAllStringSubmatch(trimmed, -1) {
 		if len(match) >= 4 {
 			add(match[2])
+			if match[2] != "" {
+				unescaped := strings.NewReplacer(`\\`, `\`, `\'`, `'`).Replace(match[2])
+				add(unescaped)
+			}
 			add(match[3])
 		}
 	}

@@ -306,8 +306,8 @@ func TestKennelRejectsTenantCredentialsSourceOverrides(t *testing.T) {
 			}
 			c := testClient(t, user, llmNS, kennel)
 			r := &KennelReconciler{Client: c, EnableESO: true}
-			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kennel)}); err == nil {
-				t.Fatal("expected error rejecting tenant-supplied credentials source")
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kennel)}); err != nil {
+				t.Fatalf("expected permanent InvalidCredentialsSource status without backoff error, got %v", err)
 			}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(kennel), kennel); err != nil {
 				t.Fatal(err)

@@ -146,6 +146,10 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			Reason: reason, Message: err.Error(),
 		})
 		res, statusErr := finish(agentfarmv1alpha1.KennelPhaseFailed, reason, err.Error(), 0)
+		if errors.Is(err, errInvalidCredentialsSource) {
+			// Permanent user spec error: persist Failed status without triggering backoff requeue noise.
+			return res, statusErr
+		}
 		return res, errors.Join(err, statusErr)
 	}
 	if kennel.Spec.Credentials != nil {

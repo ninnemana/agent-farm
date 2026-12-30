@@ -223,6 +223,9 @@ func extractTokenExpiry(tok string) (time.Time, error) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return time.Time{}, fmt.Errorf("controlplane: unmarshal minted token claims: %w", err)
 	}
+	if claims.Exp <= 0 {
+		return time.Time{}, errors.New("controlplane: minted token missing valid exp claim")
+	}
 	return time.Unix(claims.Exp, 0).UTC(), nil
 }
 

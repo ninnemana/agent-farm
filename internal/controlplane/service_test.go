@@ -13,6 +13,7 @@ import (
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	"github.com/agent-farm/agent-farm/internal/identity"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -404,5 +405,78 @@ func TestService_MintToken(t *testing.T) {
 		Path:        "/v1/exec",
 	}); !errors.Is(err, authz.ErrForbidden) {
 		t.Fatalf("Authorize route token with wrong method err = %v, want ErrForbidden", err)
+	}
+}
+
+func TestService_TerminatingUserPatchNotFoundAndImpersonation(t *testing.T) {
+	ctx := context.Background()
+	carol := Caller{Subject: "okta|carol", Email: "carol@example.com", Groups: []string{"eng"}}
+	carolNS := identity.NamespaceForSubject(carol.Subject)
+	now := metav1.Now()
+
+	// 1. OnboardUser rejects a terminating User CR with ErrFailedPrecondition.
+	terminatingUser := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              carolNS,
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"control-plane.agentfarm.dev/user-cleanup"},
+		},
+		Spec: agentfarmv1alpha1.UserSpec{Subject: carol.Subject, Email: carol.Email},
+	}
+	svc, _, _ := newTestService(t, terminatingUser)
+	if _, err := svc.OnboardUser(ctx, carol); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("terminating User err = %v, want ErrFailedPrecondition", err)
+	}
+
+	// 2. ResumeSandbox maps NotFound returned by Patch to ErrNotFound.
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme corev1: %v", err)
+	}
+	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme v1alpha1: %v", err)
+	}
+	suspended := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "vanishing", Namespace: carolNS, UID: "uid-vanishing"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "go", Owner: carol.Subject, OperatingMode: agentfarmv1alpha1.OperatingModeSuspended},
+	}
+	patchGoneClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(suspended).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				return apierrors.NewNotFound(agentfarmv1alpha1.GroupVersion.WithResource("kennels").GroupResource(), obj.GetName())
+			},
+		}).Build()
+	minter, err := GenerateTokenMinter("test-kid", DefaultTokenTTL)
+	if err != nil {
+		t.Fatalf("GenerateTokenMinter: %v", err)
+	}
+	svcGone := &Service{Client: patchGoneClient, Minter: minter}
+	if _, err := svcGone.ResumeSandbox(ctx, carol, ResumeSandboxRequest{Namespace: carolNS, KennelName: "vanishing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Patch NotFound err = %v, want ErrNotFound", err)
+	}
+
+	// 3. UserClient hook is used for Kennel writes while OnboardUser stays on admin Client.
+	adminSvc, adminCl, _ := newTestService(t)
+	var userClientCalls []string
+	adminSvc.UserClient = func(caller Caller) (client.Client, error) {
+		userClientCalls = append(userClientCalls, caller.Subject)
+		return adminCl, nil
+	}
+	if _, err := adminSvc.OnboardUser(ctx, carol); err != nil {
+		t.Fatalf("OnboardUser failed: %v", err)
+	}
+	if len(userClientCalls) != 0 {
+		t.Fatalf("OnboardUser unexpectedly invoked UserClient: %v", userClientCalls)
+	}
+	if _, err := adminSvc.CreateSandbox(ctx, carol, CreateSandboxRequest{Profile: "go", Name: "imp-box"}); err != nil {
+		t.Fatalf("CreateSandbox with UserClient failed: %v", err)
+	}
+	if _, err := adminSvc.ResumeSandbox(ctx, carol, ResumeSandboxRequest{Namespace: carolNS, KennelName: "imp-box"}); err != nil {
+		t.Fatalf("ResumeSandbox with UserClient failed: %v", err)
+	}
+	if len(userClientCalls) != 2 || userClientCalls[0] != carol.Subject || userClientCalls[1] != carol.Subject {
+		t.Fatalf("UserClient calls = %v, want [%q, %q]", userClientCalls, carol.Subject, carol.Subject)
 	}
 }

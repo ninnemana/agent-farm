@@ -250,6 +250,16 @@ func TestTokenMinter_ValidationAndDefensiveCopy(t *testing.T) {
 	if !minter.PublicKey().Equal(priv.Public()) {
 		t.Fatal("mutating returned PublicKey slice mutated minter key")
 	}
+
+	// extractTokenExpiry rejects missing or non-positive exp claims.
+	zeroPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":0}`))
+	if _, err := extractTokenExpiry("v2.kid." + zeroPayload + ".sig"); err == nil {
+		t.Fatal("expected error for zero exp claim")
+	}
+	missingPayload := base64.RawURLEncoding.EncodeToString([]byte(`{}`))
+	if _, err := extractTokenExpiry("v2.kid." + missingPayload + ".sig"); err == nil {
+		t.Fatal("expected error for missing exp claim")
+	}
 }
 
 func TestLoadTokenMinterFromFile(t *testing.T) {

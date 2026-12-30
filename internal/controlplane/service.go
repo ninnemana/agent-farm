@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	"github.com/agent-farm/agent-farm/internal/identity"
@@ -27,16 +28,35 @@ var (
 
 // Caller describes the authenticated user invoking a control-plane operation.
 type Caller struct {
-	Subject     string `json:"subject"`
-	Email       string `json:"email"`
-	Team        string `json:"team,omitempty"`
-	DisplayName string `json:"displayName,omitempty"`
+	Subject     string   `json:"subject"`
+	Email       string   `json:"email"`
+	Team        string   `json:"team,omitempty"`
+	DisplayName string   `json:"displayName,omitempty"`
+	Groups      []string `json:"groups,omitempty"`
 }
 
 // Service implements the request-serving sandbox control-plane operations.
 type Service struct {
 	Client client.Client
-	Minter *TokenMinter
+	// UserClient optionally returns a caller-impersonating Kubernetes client used
+	// for user-scoped Kennel writes (CreateSandbox, ResumeSandbox) so admission
+	// webhooks observe the caller's identity. When nil, Client is used directly.
+	UserClient func(caller Caller) (client.Client, error)
+	Minter     *TokenMinter
+}
+
+func (s *Service) clientForKennelWrite(caller Caller) (client.Client, error) {
+	if s.UserClient != nil {
+		cl, err := s.UserClient(caller)
+		if err != nil {
+			return nil, fmt.Errorf("controlplane: create caller client: %w", err)
+		}
+		if cl == nil {
+			return nil, errors.New("controlplane: caller client factory returned nil")
+		}
+		return cl, nil
+	}
+	return s.Client, nil
 }
 
 // CreateSandboxRequest matches CreateSandboxRequest in proto/agentfarm/v1/controlplane.proto.
@@ -103,6 +123,9 @@ func (s *Service) OnboardUser(ctx context.Context, caller Caller) (*agentfarmv1a
 		if existing.Spec.Subject != caller.Subject {
 			return nil, fmt.Errorf("%w: user %q is owned by another subject", ErrAlreadyExists, ns)
 		}
+		if !existing.DeletionTimestamp.IsZero() {
+			return nil, fmt.Errorf("%w: user %q is being deleted", ErrFailedPrecondition, ns)
+		}
 		return &existing, nil
 	}
 	if !apierrors.IsNotFound(err) {
@@ -126,6 +149,9 @@ func (s *Service) OnboardUser(ctx context.Context, caller Caller) (*agentfarmv1a
 			if getErr := s.Client.Get(ctx, types.NamespacedName{Name: ns}, &raced); getErr == nil {
 				if raced.Spec.Subject != caller.Subject {
 					return nil, fmt.Errorf("%w: user %q is owned by another subject", ErrAlreadyExists, ns)
+				}
+				if !raced.DeletionTimestamp.IsZero() {
+					return nil, fmt.Errorf("%w: user %q is being deleted", ErrFailedPrecondition, ns)
 				}
 				return &raced, nil
 			}
@@ -156,9 +182,13 @@ func (s *Service) CreateSandbox(ctx context.Context, caller Caller, req CreateSa
 
 	ns := identity.NamespaceForSubject(caller.Subject)
 	key := types.NamespacedName{Namespace: ns, Name: req.Name}
+	writeClient, err := s.clientForKennelWrite(caller)
+	if err != nil {
+		return nil, err
+	}
 
 	var existing agentfarmv1alpha1.Kennel
-	err := s.Client.Get(ctx, key, &existing)
+	err = writeClient.Get(ctx, key, &existing)
 	if err == nil {
 		return s.createSandboxFromExisting(&existing, caller.Subject)
 	}
@@ -186,10 +216,10 @@ func (s *Service) CreateSandbox(ctx context.Context, caller Caller, req CreateSa
 		}
 	}
 
-	if err := s.Client.Create(ctx, kennel); err != nil {
+	if err := writeClient.Create(ctx, kennel); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			var raced agentfarmv1alpha1.Kennel
-			if getErr := s.Client.Get(ctx, key, &raced); getErr == nil {
+			if getErr := writeClient.Get(ctx, key, &raced); getErr == nil {
 				return s.createSandboxFromExisting(&raced, caller.Subject)
 			}
 			return nil, fmt.Errorf("%w: kennel %s/%s already exists", ErrAlreadyExists, ns, req.Name)
@@ -249,8 +279,13 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 		return nil, fmt.Errorf("%w: namespace does not match caller identity", ErrPermissionDenied)
 	}
 
+	writeClient, err := s.clientForKennelWrite(caller)
+	if err != nil {
+		return nil, err
+	}
+
 	var kennel agentfarmv1alpha1.Kennel
-	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: req.KennelName}, &kennel); err != nil {
+	if err := writeClient.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: req.KennelName}, &kennel); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
 		}
@@ -269,7 +304,10 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 	if kennel.Spec.OperatingMode != agentfarmv1alpha1.OperatingModeRunning {
 		patch := client.MergeFrom(kennel.DeepCopy())
 		kennel.Spec.OperatingMode = agentfarmv1alpha1.OperatingModeRunning
-		if err := s.Client.Patch(ctx, &kennel, patch); err != nil {
+		if err := writeClient.Patch(ctx, &kennel, patch); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+			}
 			return nil, fmt.Errorf("controlplane: patch kennel operating mode: %w", err)
 		}
 	}
@@ -338,13 +376,13 @@ func (s *Service) MintToken(ctx context.Context, caller Caller, req MintTokenReq
 
 	var (
 		tok string
-		exp = metav1.Time{}
+		exp time.Time
 		err error
 	)
 	if sandboxScoped {
-		tok, exp.Time, err = s.Minter.MintSandboxToken(kennel.Namespace, kennel.Name, string(kennel.UID))
+		tok, exp, err = s.Minter.MintSandboxToken(kennel.Namespace, kennel.Name, string(kennel.UID))
 	} else {
-		tok, exp.Time, err = s.Minter.MintRouteToken(RouteTarget{
+		tok, exp, err = s.Minter.MintRouteToken(RouteTarget{
 			Namespace:  kennel.Namespace,
 			KennelName: kennel.Name,
 			UID:        string(kennel.UID),

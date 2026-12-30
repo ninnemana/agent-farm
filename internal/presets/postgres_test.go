@@ -580,6 +580,9 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if strings.Contains(msg, secretURL) || strings.Contains(msg, secretPass) {
 			t.Fatalf("Resolve error leaked credentials: %q", msg)
 		}
+		if errors.Unwrap(err) != nil {
+			t.Fatalf("redacted Resolve error must not wrap raw error: %v", errors.Unwrap(err))
+		}
 	})
 
 	t.Run("connect error with DSN password redacted", func(t *testing.T) {
@@ -601,6 +604,48 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		msg := err.Error()
 		if strings.Contains(msg, kvDSN) || strings.Contains(msg, dsnPass) {
 			t.Fatalf("Resolve error leaked DSN credentials: %q", msg)
+		}
+		if errors.Unwrap(err) != nil {
+			t.Fatalf("redacted connect error must not wrap raw error: %v", errors.Unwrap(err))
+		}
+	})
+
+	t.Run("single-quoted libpq password and literal plus in URL userinfo", func(t *testing.T) {
+		const quotedDSN = `host=pg.internal user=ro password='p\'w\\s' dbname=agentfarm`
+		registerStub(t, quotedDSN, &stubState{
+			queryErr: errors.New(`auth failed for secret p'w\s`),
+		})
+		store, err := OpenReadOnly(stubDriverName, quotedDSN)
+		if err != nil {
+			t.Fatalf("OpenReadOnly() error = %v", err)
+		}
+		defer store.Close()
+
+		_, err = store.Resolve(context.Background(), []string{"p1"})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if strings.Contains(err.Error(), `p'w\s`) || errors.Unwrap(err) != nil {
+			t.Fatalf("single-quoted libpq password leaked or wrapped: %q (unwrap=%v)", err.Error(), errors.Unwrap(err))
+		}
+
+		// Authority password "+" must not turn into a space and redact spaces in errors.
+		const plusURL = "postgres://ro:+@bad@pg.internal:5432/presets"
+		registerStub(t, plusURL, &stubState{
+			queryErr: errors.New("connection refused by upstream"),
+		})
+		plusStore, err := OpenReadOnly(stubDriverName, plusURL)
+		if err != nil {
+			t.Fatalf("OpenReadOnly() error = %v", err)
+		}
+		defer plusStore.Close()
+
+		_, err = plusStore.Resolve(context.Background(), []string{"p1"})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), "connection refused by upstream") {
+			t.Fatalf("literal '+' password unexpectedly redacted spaces: %q", err.Error())
 		}
 	})
 

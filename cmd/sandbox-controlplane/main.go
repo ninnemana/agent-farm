@@ -18,6 +18,7 @@ import (
 	"github.com/agent-farm/agent-farm/internal/controlplane"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -124,7 +125,12 @@ func RequireAuth(auth Authenticator, next http.Handler) http.Handler {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		header := r.Header.Get("Authorization")
+		vals := r.Header.Values("Authorization")
+		if len(vals) != 1 {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		header := vals[0]
 		token, ok := strings.CutPrefix(header, "Bearer ")
 		if !ok || token == "" || strings.TrimSpace(token) != token || strings.ContainsAny(token, " \t\r\n") {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -272,6 +278,9 @@ func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("request body is empty")
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -333,6 +342,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, controlplane.ErrFailedPrecondition):
 		writeJSONError(w, http.StatusPreconditionFailed, err.Error())
 	default:
+		ctrl.Log.WithName("sandbox-controlplane").Error(err, "controlplane request failed")
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 	}
 }
@@ -382,6 +392,7 @@ func main() {
 	allowEphemeral := flag.Bool("allow-ephemeral-key", false, "Allow generating an ephemeral Ed25519 signing key when --signing-key-file is omitted")
 	bearerTokensFile := flag.String("bearer-tokens-file", "", "Optional path to JSON file mapping bearer tokens to Caller identities")
 	tokenTTL := flag.Duration("token-ttl", controlplane.DefaultTokenTTL, "Lifetime of minted Scoped-Token v2 tokens")
+	impersonateCaller := flag.Bool("impersonate-caller", false, "Use per-caller Kubernetes impersonation for user-scoped Kennel writes (CreateSandbox, ResumeSandbox)")
 
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
@@ -428,6 +439,16 @@ func main() {
 	svc := &controlplane.Service{
 		Client: k8sClient,
 		Minter: minter,
+	}
+	if *impersonateCaller {
+		svc.UserClient = func(caller controlplane.Caller) (client.Client, error) {
+			impCfg := rest.CopyConfig(cfg)
+			impCfg.Impersonate = rest.ImpersonationConfig{
+				UserName: caller.Subject,
+				Groups:   append([]string(nil), caller.Groups...),
+			}
+			return client.New(impCfg, client.Options{Scheme: scheme})
+		}
 	}
 	srv := newServer(*listenAddr, NewHandler(svc, auth))
 

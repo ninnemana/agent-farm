@@ -66,12 +66,14 @@ func (r *UserReconciler) reconcileUserDelete(ctx context.Context, user *agentfar
 		ns := &corev1.Namespace{}
 		err := r.Get(ctx, client.ObjectKey{Name: user.Name}, ns)
 		if err != nil && !apierrors.IsNotFound(err) {
+			r.recordUserFinalizerTimeout(ctx, user, err.Error())
 			return ctrl.Result{}, fmt.Errorf("get User namespace %s for deletion: %w", user.Name, err)
 		}
 		if err == nil && controlledBy(ns, user, "User") {
 			// 2. Delete all Kennels in the owned namespace so their finalizers run first.
 			kennels := &agentfarmv1alpha1.KennelList{}
 			if err := r.List(ctx, kennels, client.InNamespace(user.Name)); err != nil {
+				r.recordUserFinalizerTimeout(ctx, user, err.Error())
 				return ctrl.Result{}, fmt.Errorf("list Kennels for User deletion: %w", err)
 			}
 			if len(kennels.Items) > 0 {
@@ -79,6 +81,7 @@ func (r *UserReconciler) reconcileUserDelete(ctx context.Context, user *agentfar
 					k := &kennels.Items[i]
 					if k.DeletionTimestamp.IsZero() {
 						if err := r.Delete(ctx, k); err != nil && !apierrors.IsNotFound(err) {
+							r.recordUserFinalizerTimeout(ctx, user, err.Error())
 							return ctrl.Result{}, fmt.Errorf("delete Kennel %s/%s: %w", k.Namespace, k.Name, err)
 						}
 					}
@@ -92,6 +95,7 @@ func (r *UserReconciler) reconcileUserDelete(ctx context.Context, user *agentfar
 			if ns.DeletionTimestamp.IsZero() {
 				uid, rv := ns.UID, ns.ResourceVersion
 				if err := r.Delete(ctx, ns, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
+					r.recordUserFinalizerTimeout(ctx, user, err.Error())
 					return ctrl.Result{}, fmt.Errorf("delete User namespace %s: %w", user.Name, err)
 				}
 			}

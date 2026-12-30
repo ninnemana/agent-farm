@@ -319,3 +319,31 @@ func TestNewServer_Timeouts(t *testing.T) {
 		t.Fatalf("unexpected server timeouts: %+v", srv)
 	}
 }
+
+func TestRequireAuth_RejectsDuplicateAuthorizationHeaders(t *testing.T) {
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		"valid-token": {Subject: "okta|alice", Email: "alice@example.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+	req.Header.Add("Authorization", "Bearer valid-token")
+	req.Header.Add("Authorization", "Bearer second-token")
+	rec := httptest.NewRecorder()
+	RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate Authorization headers status = %d, want 401", rec.Code)
+	}
+}
+
+func TestDecodeJSONBody_NilBody(t *testing.T) {
+	req := &http.Request{Method: http.MethodPost, Body: nil}
+	rec := httptest.NewRecorder()
+	var dst map[string]any
+	if err := decodeJSONBody(rec, req, &dst); err == nil {
+		t.Fatal("expected error for nil request body")
+	}
+}

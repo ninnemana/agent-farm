@@ -54,6 +54,8 @@ func main() {
 			options.OperatorUsername = opUser
 		} else if ns, sa := strings.TrimSpace(os.Getenv("POD_NAMESPACE")), strings.TrimSpace(os.Getenv("POD_SERVICE_ACCOUNT")); ns != "" && sa != "" {
 			options.OperatorUsername = fmt.Sprintf("system:serviceaccount:%s:%s", ns, sa)
+		} else {
+			logger.Info("WARNING: admission webhook enabled without AGENTFARM_OPERATOR_USERNAME or POD_NAMESPACE/POD_SERVICE_ACCOUNT; operator finalizer patches will be denied by the security webhook")
 		}
 	}
 
