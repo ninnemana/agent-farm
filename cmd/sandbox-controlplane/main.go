@@ -1,0 +1,458 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
+	"github.com/agent-farm/agent-farm/internal/controlplane"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+)
+
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	shutdownTimeout     = 10 * time.Second
+)
+
+type callerContextKey struct{}
+
+// Authenticator resolves an HTTP Bearer token into a verified control-plane Caller.
+type Authenticator interface {
+	Authenticate(ctx context.Context, bearerToken string) (controlplane.Caller, error)
+}
+
+type staticTokenEntry struct {
+	token  []byte
+	caller controlplane.Caller
+}
+
+// StaticTokenAuthenticator verifies static Bearer tokens using constant-time comparisons.
+type StaticTokenAuthenticator struct {
+	entries []staticTokenEntry
+}
+
+// NewStaticTokenAuthenticator builds a StaticTokenAuthenticator from a map of token -> Caller.
+func NewStaticTokenAuthenticator(tokens map[string]controlplane.Caller) (*StaticTokenAuthenticator, error) {
+	if len(tokens) == 0 {
+		return nil, errors.New("bearer token map must not be empty")
+	}
+	entries := make([]staticTokenEntry, 0, len(tokens))
+	for tok, caller := range tokens {
+		if tok == "" || strings.TrimSpace(tok) != tok || strings.ContainsAny(tok, " \t\r\n") {
+			return nil, errors.New("bearer token map contains an empty or malformed token key")
+		}
+		if strings.TrimSpace(caller.Subject) == "" {
+			return nil, errors.New("bearer token entry missing caller subject")
+		}
+		entries = append(entries, staticTokenEntry{
+			token:  []byte(tok),
+			caller: caller,
+		})
+	}
+	return &StaticTokenAuthenticator{entries: entries}, nil
+}
+
+// LoadStaticTokenAuthenticator loads a JSON map of bearer token -> Caller from path.
+func LoadStaticTokenAuthenticator(path string) (*StaticTokenAuthenticator, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("bearer tokens file path must not be empty")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read bearer tokens file: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var raw map[string]controlplane.Caller
+	if err := dec.Decode(&raw); err != nil {
+		return nil, errors.New("decode bearer tokens file: invalid JSON or unknown field")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("bearer tokens file contains trailing data")
+	}
+	return NewStaticTokenAuthenticator(raw)
+}
+
+// Authenticate checks bearerToken against all configured entries using constant-time comparison.
+func (a *StaticTokenAuthenticator) Authenticate(_ context.Context, bearerToken string) (controlplane.Caller, error) {
+	if a == nil || bearerToken == "" {
+		return controlplane.Caller{}, errors.New("unauthorized")
+	}
+	candidate := []byte(bearerToken)
+	var (
+		matched bool
+		caller  controlplane.Caller
+	)
+	for i := range a.entries {
+		if subtle.ConstantTimeCompare(a.entries[i].token, candidate) == 1 {
+			matched = true
+			caller = a.entries[i].caller
+		}
+	}
+	if !matched {
+		return controlplane.Caller{}, errors.New("unauthorized")
+	}
+	return caller, nil
+}
+
+// CallerFromContext retrieves the authenticated Caller stored by RequireAuth.
+func CallerFromContext(ctx context.Context) (controlplane.Caller, bool) {
+	caller, ok := ctx.Value(callerContextKey{}).(controlplane.Caller)
+	return caller, ok
+}
+
+// RequireAuth wraps next with fail-closed Bearer authentication middleware.
+func RequireAuth(auth Authenticator, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth == nil {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		header := r.Header.Get("Authorization")
+		token, ok := strings.CutPrefix(header, "Bearer ")
+		if !ok || token == "" || strings.TrimSpace(token) != token || strings.ContainsAny(token, " \t\r\n") {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		caller, err := auth.Authenticate(r.Context(), token)
+		if err != nil || strings.TrimSpace(caller.Subject) == "" {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		ctx := context.WithValue(r.Context(), callerContextKey{}, caller)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+type onboardUserResponse struct {
+	Name        string `json:"name"`
+	Namespace   string `json:"namespace"`
+	Subject     string `json:"subject"`
+	Email       string `json:"email"`
+	Team        string `json:"team,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// NewHandler wires all control-plane HTTP routes, keeping health and public key discovery
+// unauthenticated while protecting all mutation and token-minting endpoints with RequireAuth.
+func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if svc == nil || svc.Client == nil || svc.Minter == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "not ready")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+
+	mux.HandleFunc("GET /.well-known/sandbox-router-keys.json", func(w http.ResponseWriter, _ *http.Request) {
+		if svc == nil || svc.Minter == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "signing key not ready")
+			return
+		}
+		keySet, err := svc.Minter.KeySetJSON()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(keySet)
+	})
+
+	mux.Handle("POST /v1/users/onboard", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var empty struct{}
+		if err := decodeOptionalEmptyJSONBody(w, r, &empty); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		user, err := svc.OnboardUser(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		ns := user.Status.Namespace
+		if ns == "" {
+			ns = user.Name
+		}
+		writeJSON(w, http.StatusOK, onboardUserResponse{
+			Name:        user.Name,
+			Namespace:   ns,
+			Subject:     user.Spec.Subject,
+			Email:       user.Spec.Email,
+			Team:        user.Spec.Team,
+			DisplayName: user.Spec.DisplayName,
+		})
+	})))
+
+	mux.Handle("POST /v1/sandboxes", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.CreateSandboxRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		resp, err := svc.CreateSandbox(r.Context(), caller, req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})))
+
+	mux.Handle("POST /v1/sandboxes/resume", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.ResumeSandboxRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		resp, err := svc.ResumeSandbox(r.Context(), caller, req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})))
+
+	mux.Handle("POST /v1/tokens/mint", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.MintTokenRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		resp, err := svc.MintToken(r.Context(), caller, req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})))
+
+	return mux
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain a single JSON object")
+		}
+		return err
+	}
+	return nil
+}
+
+func decodeOptionalEmptyJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain a single JSON object")
+		}
+		return err
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+}
+
+func writeServiceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, controlplane.ErrInvalidArgument):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, controlplane.ErrPermissionDenied):
+		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, controlplane.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, controlplane.ErrAlreadyExists):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, controlplane.ErrFailedPrecondition):
+		writeJSONError(w, http.StatusPreconditionFailed, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal server error"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func buildMinter(signingKeyFile, kid string, allowEphemeral bool, ttl time.Duration) (*controlplane.TokenMinter, error) {
+	if strings.TrimSpace(signingKeyFile) != "" {
+		return controlplane.LoadTokenMinterFromFile(signingKeyFile, ttl)
+	}
+	if !allowEphemeral {
+		return nil, errors.New("refusing to start without --signing-key-file (pass --allow-ephemeral-key for non-production ephemeral keys)")
+	}
+	return controlplane.GenerateTokenMinter(kid, ttl)
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func main() {
+	listenAddr := flag.String("listen-addr", ":8080", "HTTP listen address")
+	signingKeyFile := flag.String("signing-key-file", "", "Path to JSON signing key file {\"kid\":\"...\",\"privateKey\":\"...\"}")
+	kid := flag.String("kid", "ephemeral-v2", "Key ID used when --allow-ephemeral-key=true and --signing-key-file is empty")
+	allowEphemeral := flag.Bool("allow-ephemeral-key", false, "Allow generating an ephemeral Ed25519 signing key when --signing-key-file is omitted")
+	bearerTokensFile := flag.String("bearer-tokens-file", "", "Optional path to JSON file mapping bearer tokens to Caller identities")
+	tokenTTL := flag.Duration("token-ttl", controlplane.DefaultTokenTTL, "Lifetime of minted Scoped-Token v2 tokens")
+
+	logging := zap.Options{}
+	logging.BindFlags(flag.CommandLine)
+	flag.Parse()
+
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logging)))
+	logger := ctrl.Log.WithName("sandbox-controlplane")
+
+	minter, err := buildMinter(*signingKeyFile, *kid, *allowEphemeral, *tokenTTL)
+	if err != nil {
+		logger.Error(err, "Initialize token minter")
+		os.Exit(1)
+	}
+
+	var auth Authenticator
+	if strings.TrimSpace(*bearerTokensFile) != "" {
+		auth, err = LoadStaticTokenAuthenticator(*bearerTokensFile)
+		if err != nil {
+			logger.Error(err, "Load bearer tokens file")
+			os.Exit(1)
+		}
+	}
+
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		logger.Error(err, "Load Kubernetes configuration")
+		os.Exit(1)
+	}
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Register core/v1 scheme")
+		os.Exit(1)
+	}
+	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Register agentfarm v1alpha1 scheme")
+		os.Exit(1)
+	}
+	k8sClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		logger.Error(err, "Create Kubernetes client")
+		os.Exit(1)
+	}
+
+	svc := &controlplane.Service{
+		Client: k8sClient,
+		Minter: minter,
+	}
+	srv := newServer(*listenAddr, NewHandler(svc, auth))
+
+	ctx := ctrl.SetupSignalHandler()
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("Starting sandbox-controlplane HTTP server", "listenAddr", *listenAddr, "kid", minter.KeyID())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			logger.Error(err, "HTTP server failed")
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error(err, "Graceful HTTP shutdown failed")
+			os.Exit(1)
+		}
+	}
+}
