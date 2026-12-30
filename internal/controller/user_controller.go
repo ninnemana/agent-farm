@@ -50,32 +50,56 @@ type UserReconciler struct {
 // +kubebuilder:rbac:groups=control-plane.agentfarm.dev,resources=kennels,verbs=get;list;watch;create;update;delete
 
 func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, deleted, err := r.reconcile(ctx, req)
+	recordUserReconcile(classifyReconcileResult(res, deleted, err))
+	return res, err
+}
+
+func (r *UserReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, bool, error) {
 	user := &agentfarmv1alpha1.User{}
 	if err := r.Get(ctx, req.NamespacedName, user); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, true, nil
+		}
+		return ctrl.Result{}, false, err
 	}
 	if !user.DeletionTimestamp.IsZero() {
-		return r.reconcileUserDelete(ctx, user)
+		hadFinalizer := controllerutil.ContainsFinalizer(user, UserFinalizer)
+		res, err := r.reconcileUserDelete(ctx, user)
+		if err != nil {
+			return res, false, err
+		}
+		if res.RequeueAfter > 0 {
+			return res, false, nil
+		}
+		if hadFinalizer && !controllerutil.ContainsFinalizer(user, UserFinalizer) {
+			now := time.Now()
+			if r.now != nil {
+				now = r.now()
+			}
+			observeNamespaceTerminating(now.Sub(user.DeletionTimestamp.Time))
+		}
+		return res, true, nil
 	}
 	logger := log.FromContext(ctx).WithValues("user", user.Name, "subject", user.Spec.Subject, "team", user.Spec.Team)
 	if patched, err := r.ensureUserFinalizer(ctx, user); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	} else if patched {
 		logger.Info("Added User cleanup finalizer")
 	}
 
 	before := user.Status.DeepCopy()
-	finishWithRequeue := func(reason, message string, after time.Duration) (ctrl.Result, error) {
+	finishWithRequeue := func(reason, message string, after time.Duration) (ctrl.Result, bool, error) {
 		meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
 			Type: "Ready", Status: metav1.ConditionFalse, ObservedGeneration: user.Generation,
 			Reason: reason, Message: message,
 		})
 		if apiequality.Semantic.DeepEqual(*before, user.Status) {
-			return ctrl.Result{RequeueAfter: after}, nil
+			return ctrl.Result{RequeueAfter: after}, false, nil
 		}
-		return ctrl.Result{RequeueAfter: after}, r.Status().Update(ctx, user)
+		return ctrl.Result{RequeueAfter: after}, false, r.Status().Update(ctx, user)
 	}
-	finish := func(reason, message string) (ctrl.Result, error) {
+	finish := func(reason, message string) (ctrl.Result, bool, error) {
 		return finishWithRequeue(reason, message, 0)
 	}
 
@@ -108,7 +132,7 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return finish("NamespaceOwnershipConflict", "The derived namespace already exists and is not managed for this User")
 	}
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if !ns.DeletionTimestamp.IsZero() || ns.Status.Phase != corev1.NamespaceActive {
 		user.Status.Namespace = ""
@@ -120,14 +144,14 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		if errors.Is(err, errResourceOwnership) {
 			return finish("NamespaceResourceConflict", "A required namespace resource is not managed for this User")
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if r.EnableTenantRBAC {
 		if err := r.ensureTenantRBAC(ctx, user, nsName); err != nil {
 			if errors.Is(err, errResourceOwnership) {
 				return finish("NamespaceResourceConflict", "A tenant RBAC resource is not managed for this User")
 			}
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	}
 	if r.EnableInternalNetworkPolicy {
@@ -135,7 +159,7 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			if errors.Is(err, errResourceOwnership) {
 				return finish("NamespaceResourceConflict", "The internal allow NetworkPolicy is not managed for this User")
 			}
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	}
 	if r.CiliumEgress != nil {
@@ -148,13 +172,13 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			condition.Reason = "PolicyWriteFailed"
 			condition.Message = "The Cilium egress policy could not be reconciled"
 			meta.SetStatusCondition(&user.Status.Conditions, condition)
-			result, statusErr := finish("CiliumPolicyNotConfigured", condition.Message)
-			return result, errors.Join(err, statusErr)
+			result, _, statusErr := finish("CiliumPolicyNotConfigured", condition.Message)
+			return result, false, errors.Join(err, statusErr)
 		}
 		meta.SetStatusCondition(&user.Status.Conditions, condition)
 	} else {
 		if err := r.removeCiliumEgress(ctx, user, nsName); err != nil {
-			return ctrl.Result{}, fmt.Errorf("remove disabled Cilium egress policy: %w", err)
+			return ctrl.Result{}, false, fmt.Errorf("remove disabled Cilium egress policy: %w", err)
 		}
 		meta.RemoveStatusCondition(&user.Status.Conditions, "CiliumPolicyConfigured")
 	}
@@ -173,8 +197,8 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 				condition.Message = "The existing SecretStore is not managed for this User"
 			}
 			meta.SetStatusCondition(&user.Status.Conditions, condition)
-			result, statusErr := finish("SecretStoreNotConfigured", condition.Message)
-			return result, errors.Join(err, statusErr)
+			result, _, statusErr := finish("SecretStoreNotConfigured", condition.Message)
+			return result, false, errors.Join(err, statusErr)
 		}
 		if outcome.ready {
 			condition.Status = metav1.ConditionTrue
@@ -193,9 +217,9 @@ func (r *UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		})
 		logger.Info("User reconciled Ready", "namespace", nsName)
 		if !apiequality.Semantic.DeepEqual(*before, user.Status) {
-			return ctrl.Result{RequeueAfter: requeue}, r.Status().Update(ctx, user)
+			return ctrl.Result{RequeueAfter: requeue}, false, r.Status().Update(ctx, user)
 		}
-		return ctrl.Result{RequeueAfter: requeue}, nil
+		return ctrl.Result{RequeueAfter: requeue}, false, nil
 	}
 	return finishWithRequeue("ProvisioningNotConfigured", "Namespace quotas and default-deny networking exist; tenant RBAC, internal network allow rules, and SecretStore are not configured", requeue)
 }

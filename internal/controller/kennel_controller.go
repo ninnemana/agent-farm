@@ -61,15 +61,41 @@ func (r *KennelReconciler) retryDelay() time.Duration {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch;update
 
 func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, deleted, err := r.reconcile(ctx, req)
+	recordKennelReconcile(classifyReconcileResult(res, deleted, err))
+	return res, err
+}
+
+func (r *KennelReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, bool, error) {
 	kennel := &agentfarmv1alpha1.Kennel{}
 	if err := r.Get(ctx, req.NamespacedName, kennel); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			clearKennelPhase(req.NamespacedName)
+			return ctrl.Result{}, true, nil
+		}
+		return ctrl.Result{}, false, err
 	}
 	if !kennel.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, kennel)
 	}
 
 	before := kennel.Status.DeepCopy()
+	now := time.Now()
+	if r.now != nil {
+		now = r.now()
+	}
+	observeCredsSync := func() {
+		if kennel.Spec.Credentials == nil || kennel.CreationTimestamp.IsZero() {
+			return
+		}
+		if meta.IsStatusConditionTrue(before.Conditions, CredentialsSyncedCondition) {
+			return
+		}
+		if !meta.IsStatusConditionTrue(kennel.Status.Conditions, CredentialsSyncedCondition) {
+			return
+		}
+		observeExternalSecretSync(kennel.UID, now.Sub(kennel.CreationTimestamp.Time))
+	}
 	finish := func(phase agentfarmv1alpha1.KennelPhase, reason, message string, after time.Duration) (ctrl.Result, error) {
 		kennel.Status.Phase = phase
 		if kennel.Status.SandboxRef == nil {
@@ -84,36 +110,52 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 				return ctrl.Result{}, err
 			}
 		}
+		recordKennelPhase(client.ObjectKeyFromObject(kennel), kennel.Status.Phase)
+		observeCredsSync()
 		return ctrl.Result{RequeueAfter: after}, nil
 	}
 
 	kennel.Status.SandboxRef = nil
 	if kennel.Spec.Owner == "" || kennel.Namespace != identity.NamespaceForSubject(kennel.Spec.Owner) {
-		return finish(agentfarmv1alpha1.KennelPhaseFailed, "OwnerMismatch", "Kennel owner does not match the namespace", 0)
+		res, err := finish(agentfarmv1alpha1.KennelPhaseFailed, "OwnerMismatch", "Kennel owner does not match the namespace", 0)
+		return res, false, err
 	}
 	user := &agentfarmv1alpha1.User{}
 	if err := r.Get(ctx, client.ObjectKey{Name: kennel.Namespace}, user); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
-		return finish(agentfarmv1alpha1.KennelPhasePending, "UserNotFound", "The namespace User has not been registered", pendingRetry)
+		res, err := finish(agentfarmv1alpha1.KennelPhasePending, "UserNotFound", "The namespace User has not been registered", pendingRetry)
+		return res, false, err
 	}
 	if user.Spec.Subject != kennel.Spec.Owner {
-		return finish(agentfarmv1alpha1.KennelPhaseFailed, "OwnerMismatch", "Kennel owner does not match the namespace User", 0)
+		res, err := finish(agentfarmv1alpha1.KennelPhaseFailed, "OwnerMismatch", "Kennel owner does not match the namespace User", 0)
+		return res, false, err
 	}
 
-	now := time.Now()
-	if r.now != nil {
-		now = r.now()
-	}
 	expiresAt, next, warning := kennelExpiry(kennel, now)
 	if expiresAt != nil && !now.Before(expiresAt.Time) {
 		// Reject deletion if the user extended the deadline, opted out, or replaced the object.
+		hadFinalizer := controllerutil.ContainsFinalizer(kennel, KennelFinalizer)
 		err := r.Delete(ctx, kennel, client.Preconditions{UID: &kennel.UID, ResourceVersion: &kennel.ResourceVersion})
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				clearKennelPhase(req.NamespacedName)
+				clearExternalSecretSync(kennel.UID)
+				return ctrl.Result{}, true, nil
+			}
+			return ctrl.Result{}, false, err
+		}
+		if !hadFinalizer {
+			clearKennelPhase(req.NamespacedName)
+			clearExternalSecretSync(kennel.UID)
+			return ctrl.Result{}, true, nil
+		}
+		recordKennelPhase(req.NamespacedName, agentfarmv1alpha1.KennelPhaseDeleting)
+		return ctrl.Result{}, false, nil
 	}
 	if patched, err := r.ensureFinalizer(ctx, kennel); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	} else if patched {
 		before = kennel.Status.DeepCopy()
 		kennel.Status.SandboxRef = nil
@@ -148,9 +190,9 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		res, statusErr := finish(agentfarmv1alpha1.KennelPhaseFailed, reason, err.Error(), 0)
 		if errors.Is(err, errInvalidCredentialsSource) {
 			// Permanent user spec error: persist Failed status without triggering backoff requeue noise.
-			return res, statusErr
+			return res, false, statusErr
 		}
-		return res, errors.Join(err, statusErr)
+		return res, false, errors.Join(err, statusErr)
 	}
 	if kennel.Spec.Credentials != nil {
 		status := metav1.ConditionFalse
@@ -178,7 +220,7 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			Reason: reason, Message: err.Error(),
 		})
 		res, statusErr := finish(agentfarmv1alpha1.KennelPhaseFailed, reason, err.Error(), 0)
-		return res, errors.Join(err, statusErr)
+		return res, false, errors.Join(err, statusErr)
 	}
 	keyStatus := metav1.ConditionFalse
 	if keyOutcome.ready {
@@ -204,7 +246,7 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			Reason: reason, Message: err.Error(),
 		})
 		res, statusErr := finish(agentfarmv1alpha1.KennelPhaseFailed, reason, err.Error(), 0)
-		return res, errors.Join(err, statusErr)
+		return res, false, errors.Join(err, statusErr)
 	}
 	if len(kennel.Spec.Presets) > 0 {
 		pStatus := metav1.ConditionFalse
@@ -221,12 +263,12 @@ func (r *KennelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	depsReady := keyOutcome.ready && credOutcome.ready && presetsOutcome.ready
-	result, err := r.reconcileOrObserveSandbox(ctx, kennel, before, depsReady, finish, next)
+	result, err := r.reconcileOrObserveSandbox(ctx, kennel, before, depsReady, finish, observeCredsSync, next)
 	if err == nil && newWarning && r.recorder != nil {
 		r.recorder.AnnotatedEventf(kennel, nil, map[string]string{RequestIDAnnotation: kennel.Spec.RequestID},
 			corev1.EventTypeWarning, warning, "ExpireKennel", "Kennel will expire at %s", expiresAt.UTC().Format(time.RFC3339))
 	}
-	return result, err
+	return result, false, err
 }
 
 func (r *KennelReconciler) ensureFinalizer(ctx context.Context, kennel *agentfarmv1alpha1.Kennel) (bool, error) {
@@ -238,9 +280,11 @@ func (r *KennelReconciler) ensureFinalizer(ctx context.Context, kennel *agentfar
 	return true, r.Patch(ctx, kennel, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-func (r *KennelReconciler) reconcileDelete(ctx context.Context, kennel *agentfarmv1alpha1.Kennel) (ctrl.Result, error) {
+func (r *KennelReconciler) reconcileDelete(ctx context.Context, kennel *agentfarmv1alpha1.Kennel) (ctrl.Result, bool, error) {
 	if !controllerutil.ContainsFinalizer(kennel, KennelFinalizer) {
-		return ctrl.Result{}, nil
+		clearKennelPhase(client.ObjectKeyFromObject(kennel))
+		clearExternalSecretSync(kennel.UID)
+		return ctrl.Result{}, true, nil
 	}
 	logger := log.FromContext(ctx).WithValues("kennel", kennel.Name, "namespace", kennel.Namespace, "requestID", kennel.Spec.RequestID)
 	if kennel.Annotations[ForceAnnotation] == "true" {
@@ -276,16 +320,19 @@ func (r *KennelReconciler) reconcileDelete(ctx context.Context, kennel *agentfar
 						corev1.EventTypeWarning, "FinalizerTimeout", "DeleteKennel", "Cleanup exceeded %s timeout: %v", finalizerTimeout, cleanupErr)
 				}
 			}
-			return ctrl.Result{}, cleanupErr
+			recordKennelPhase(client.ObjectKeyFromObject(kennel), agentfarmv1alpha1.KennelPhaseDeleting)
+			return ctrl.Result{}, false, cleanupErr
 		}
 	}
 	before := kennel.DeepCopy()
 	controllerutil.RemoveFinalizer(kennel, KennelFinalizer)
 	if err := r.Patch(ctx, kennel, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
+	clearKennelPhase(client.ObjectKeyFromObject(kennel))
+	clearExternalSecretSync(kennel.UID)
 	logger.Info("Kennel cleanup complete; finalizer removed")
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, true, nil
 }
 
 func soonestRequeue(current, candidate time.Duration) time.Duration {
@@ -301,6 +348,7 @@ func (r *KennelReconciler) reconcileOrObserveSandbox(
 	before *agentfarmv1alpha1.KennelStatus,
 	depsReady bool,
 	finish func(agentfarmv1alpha1.KennelPhase, string, string, time.Duration) (ctrl.Result, error),
+	observeCredsSync func(),
 	next time.Duration,
 ) (ctrl.Result, error) {
 	template := &extensionsv1beta1.SandboxTemplate{}
@@ -387,6 +435,8 @@ func (r *KennelReconciler) reconcileOrObserveSandbox(
 			return ctrl.Result{}, err
 		}
 	}
+	recordKennelPhase(client.ObjectKeyFromObject(kennel), kennel.Status.Phase)
+	observeCredsSync()
 	return ctrl.Result{RequeueAfter: next}, nil
 }
 

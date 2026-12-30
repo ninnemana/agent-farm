@@ -281,11 +281,13 @@ func (r *KennelReconciler) ensureGatewayKeySecret(ctx context.Context, kennel *a
 		if err := r.Create(ctx, secret); err != nil {
 			return "", fmt.Errorf("create gateway-key Secret %s: %w", key, err)
 		}
+		incGatewayKeyCreated()
 		return rawKey, nil
 	}
 	if err := r.Patch(ctx, secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return "", fmt.Errorf("patch gateway-key Secret %s: %w", key, err)
 	}
+	incGatewayKeyCreated()
 	return rawKey, nil
 }
 

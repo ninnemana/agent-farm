@@ -237,6 +237,7 @@ func (s *Service) CreateSandbox(ctx context.Context, caller Caller, req CreateSa
 		return nil, errors.New("controlplane: created kennel has empty UID")
 	}
 	tok, exp, err := s.Minter.MintSandboxToken(ns, kennel.Name, string(kennel.UID))
+	RecordTokenMint(tokenMintResult(err))
 	if err != nil {
 		return nil, fmt.Errorf("controlplane: mint sandbox token: %w", err)
 	}
@@ -259,6 +260,7 @@ func (s *Service) createSandboxFromExisting(existing *agentfarmv1alpha1.Kennel, 
 		return nil, errors.New("controlplane: existing kennel has empty UID")
 	}
 	tok, exp, err := s.Minter.MintSandboxToken(existing.Namespace, existing.Name, string(existing.UID))
+	RecordTokenMint(tokenMintResult(err))
 	if err != nil {
 		return nil, fmt.Errorf("controlplane: mint sandbox token: %w", err)
 	}
@@ -325,6 +327,7 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 	}
 
 	tok, exp, err := s.Minter.MintSandboxToken(kennel.Namespace, kennel.Name, string(kennel.UID))
+	RecordTokenMint(tokenMintResult(err))
 	if err != nil {
 		return nil, fmt.Errorf("controlplane: mint sandbox token: %w", err)
 	}
@@ -337,6 +340,12 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 // MintToken verifies caller ownership of the target Kennel and mints either a sandbox-scoped
 // token (when Port, Method, and Path are all empty/zero) or a route-scoped token.
 func (s *Service) MintToken(ctx context.Context, caller Caller, req MintTokenRequest) (*MintTokenResponse, error) {
+	resp, err := s.mintToken(ctx, caller, req)
+	RecordTokenMint(tokenMintResult(err))
+	return resp, err
+}
+
+func (s *Service) mintToken(ctx context.Context, caller Caller, req MintTokenRequest) (*MintTokenResponse, error) {
 	if s == nil || s.Client == nil || s.Minter == nil {
 		return nil, errors.New("controlplane: service is not initialized")
 	}
