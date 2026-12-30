@@ -878,3 +878,119 @@ func TestOktaAuthenticator_EdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestOktaAuthenticator_CallerCancellationDoesNotPoisonCooldown(t *testing.T) {
+	key := newTestEdKey(t, "kid-1")
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	jwksStarted := make(chan struct{}, 2)
+	jwksRelease := make(chan struct{})
+	var blockJWKS atomic.Bool
+	blockJWKS.Store(true)
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":   srv.URL,
+			"jwks_uri": srv.URL + "/oauth2/v1/keys",
+		})
+	})
+	mux.HandleFunc("/oauth2/v1/keys", func(w http.ResponseWriter, _ *http.Request) {
+		if blockJWKS.Load() {
+			jwksStarted <- struct{}{}
+			<-jwksRelease
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{key.toJWK()},
+		})
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	auth, err := NewOktaAuthenticator(OktaConfig{
+		Issuer:          srv.URL,
+		Audience:        "api://sandbox",
+		CacheTTL:        15 * time.Minute,
+		RefreshCooldown: 10 * time.Second,
+		HTTPClient:      srv.Client(),
+		Now:             getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewOktaAuthenticator: %v", err)
+	}
+
+	makeTok := func(kid string) string {
+		return signJWT(t, key, map[string]any{"kid": kid}, map[string]any{
+			"iss": srv.URL,
+			"aud": "api://sandbox",
+			"sub": "okta|alice",
+			"exp": getNow().Add(30 * time.Minute).Unix(),
+		})
+	}
+
+	// 1. Cold start: attacker sends dummy JWS and cancels caller context mid-fetch.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, authErr := auth.Authenticate(cancelCtx, makeTok("dummy-kid"))
+		errCh <- authErr
+	}()
+
+	<-jwksStarted
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected canceled caller Authenticate to fail")
+	}
+
+	// Release JWKS fetch; legitimate request arriving immediately within RefreshCooldown must succeed.
+	close(jwksRelease)
+	caller, err := auth.Authenticate(context.Background(), makeTok("kid-1"))
+	if err != nil {
+		t.Fatalf("legitimate Authenticate after cold-start caller cancellation failed: %v", err)
+	}
+	if caller.Subject != "okta|alice" {
+		t.Fatalf("Subject = %q, want okta|alice", caller.Subject)
+	}
+
+	// 2. Expired cache: caller cancellation mid-refresh must also not poison RefreshCooldown.
+	advance(16 * time.Minute)
+	jwksRelease = make(chan struct{})
+	cancelCtx2, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		_, authErr := auth.Authenticate(cancelCtx2, makeTok("dummy-kid"))
+		errCh <- authErr
+	}()
+
+	<-jwksStarted
+	cancel2()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected canceled caller Authenticate on expired cache to fail")
+	}
+
+	blockJWKS.Store(false)
+	close(jwksRelease)
+	caller, err = auth.Authenticate(context.Background(), makeTok("kid-1"))
+	if err != nil {
+		t.Fatalf("legitimate Authenticate after expired-cache caller cancellation failed: %v", err)
+	}
+	if caller.Subject != "okta|alice" {
+		t.Fatalf("Subject = %q, want okta|alice", caller.Subject)
+	}
+}

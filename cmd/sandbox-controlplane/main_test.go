@@ -494,6 +494,45 @@ func TestNewHandlerWithAuthorizer(t *testing.T) {
 			t.Fatalf("500 response leaked SAR error details: %s", rec.Body.String())
 		}
 	})
+
+	t.Run("validates inputs and caller namespace binding before invoking SAR", func(t *testing.T) {
+		bobNS := identity.NamespaceForSubject("okta|bob")
+		svc := newTestControlPlaneService(t)
+		authz := &stubAuthorizer{err: fmt.Errorf("%w: should not be called", controlplane.ErrPermissionDenied)}
+		h := NewHandlerWithAuthorizer(svc, auth, authz)
+
+		cases := []struct {
+			name       string
+			path       string
+			body       string
+			wantStatus int
+		}{
+			{name: "sandboxes empty body", path: "/v1/sandboxes", body: `{}`, wantStatus: http.StatusBadRequest},
+			{name: "sandboxes invalid name", path: "/v1/sandboxes", body: `{"profile":"go-1.27","name":"BAD_NAME"}`, wantStatus: http.StatusBadRequest},
+			{name: "resume empty object", path: "/v1/sandboxes/resume", body: `{}`, wantStatus: http.StatusBadRequest},
+			{name: "resume missing kennelName", path: "/v1/sandboxes/resume", body: `{"namespace":"` + aliceNS + `"}`, wantStatus: http.StatusBadRequest},
+			{name: "resume missing namespace", path: "/v1/sandboxes/resume", body: `{"kennelName":"box-1"}`, wantStatus: http.StatusBadRequest},
+			{name: "resume foreign namespace kube-system", path: "/v1/sandboxes/resume", body: `{"namespace":"kube-system","kennelName":"box-1"}`, wantStatus: http.StatusForbidden},
+			{name: "resume another user namespace", path: "/v1/sandboxes/resume", body: `{"namespace":"` + bobNS + `","kennelName":"box-1"}`, wantStatus: http.StatusForbidden},
+			{name: "mint empty object", path: "/v1/tokens/mint", body: `{}`, wantStatus: http.StatusBadRequest},
+			{name: "mint missing kennelName", path: "/v1/tokens/mint", body: `{"namespace":"` + aliceNS + `"}`, wantStatus: http.StatusBadRequest},
+			{name: "mint missing namespace", path: "/v1/tokens/mint", body: `{"kennelName":"box-1"}`, wantStatus: http.StatusBadRequest},
+			{name: "mint foreign namespace kube-system", path: "/v1/tokens/mint", body: `{"namespace":"kube-system","kennelName":"box-1"}`, wantStatus: http.StatusForbidden},
+			{name: "mint another user namespace", path: "/v1/tokens/mint", body: `{"namespace":"` + bobNS + `","kennelName":"box-1"}`, wantStatus: http.StatusForbidden},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				before := len(authz.calls)
+				rec := doPost(h, tc.path, tc.body)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if len(authz.calls) != before {
+					t.Fatalf("SAR was invoked %d times, want 0", len(authz.calls)-before)
+				}
+			})
+		}
+	})
 }
 
 func TestBuildAuthenticator(t *testing.T) {

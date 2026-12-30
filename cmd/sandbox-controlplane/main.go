@@ -20,6 +20,7 @@ import (
 	"github.com/agent-farm/agent-farm/internal/identity"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -237,6 +238,14 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			writeDecodeError(w, err)
 			return
 		}
+		if strings.TrimSpace(req.Profile) == "" {
+			writeServiceError(w, fmt.Errorf("%w: profile is required", controlplane.ErrInvalidArgument))
+			return
+		}
+		if req.Name == "" || len(validation.IsDNS1123Label(req.Name)) != 0 {
+			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
+			return
+		}
 		if authz != nil {
 			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
 				Namespace: identity.NamespaceForSubject(caller.Subject),
@@ -268,6 +277,14 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			writeDecodeError(w, err)
 			return
 		}
+		if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.KennelName) == "" {
+			writeServiceError(w, fmt.Errorf("%w: namespace and kennelName are required", controlplane.ErrInvalidArgument))
+			return
+		}
+		if req.Namespace != identity.NamespaceForSubject(caller.Subject) {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
 		if authz != nil {
 			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
 				Namespace: req.Namespace,
@@ -297,6 +314,14 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 		var req controlplane.MintTokenRequest
 		if err := decodeJSONBody(w, r, &req); err != nil {
 			writeDecodeError(w, err)
+			return
+		}
+		if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.KennelName) == "" {
+			writeServiceError(w, fmt.Errorf("%w: namespace and kennelName are required", controlplane.ErrInvalidArgument))
+			return
+		}
+		if req.Namespace != identity.NamespaceForSubject(caller.Subject) {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
 			return
 		}
 		if authz != nil {

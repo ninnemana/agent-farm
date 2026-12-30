@@ -74,6 +74,11 @@ type jwkEntry struct {
 	ambiguous bool
 }
 
+type jwksRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 // OktaAuthenticator verifies Okta OIDC JWTs using OIDC discovery and cached JWKS keys.
 type OktaAuthenticator struct {
 	issuer            string
@@ -89,12 +94,12 @@ type OktaAuthenticator struct {
 	httpClient        *http.Client
 	now               func() time.Time
 
-	refreshMu          sync.Mutex
 	mu                 sync.RWMutex
 	keys               map[string]jwkEntry
 	fetchedAt          time.Time
 	lastRefreshAttempt time.Time
 	lastRefreshFailed  bool
+	inflight           *jwksRefreshCall
 }
 
 type oidcDiscoveryDocument struct {
@@ -386,50 +391,79 @@ func (a *OktaAuthenticator) lookupKey(ctx context.Context, kid string) (jwkEntry
 	}
 	a.mu.RUnlock()
 
-	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return jwkEntry{}, fmt.Errorf("oidc: context canceled: %w", err)
-	}
-
+	a.mu.Lock()
 	now = a.now()
-	a.mu.RLock()
 	expired = a.fetchedAt.IsZero() || now.Sub(a.fetchedAt) >= a.cacheTTL
 	if !expired {
 		if entry, ok := a.keys[kid]; ok {
-			a.mu.RUnlock()
+			a.mu.Unlock()
 			return entry, nil
 		}
 		if !a.lastRefreshAttempt.IsZero() && now.Sub(a.lastRefreshAttempt) < a.refreshCooldown {
-			a.mu.RUnlock()
+			a.mu.Unlock()
 			return jwkEntry{}, errors.New("oidc: unknown signing key")
 		}
 	} else if a.lastRefreshFailed && !a.lastRefreshAttempt.IsZero() && now.Sub(a.lastRefreshAttempt) < a.refreshCooldown {
-		a.mu.RUnlock()
+		a.mu.Unlock()
 		return jwkEntry{}, errors.New("oidc: JWKS refresh temporarily rate-limited after failure")
 	}
-	a.mu.RUnlock()
 
-	keys, err := a.fetchJWKS(ctx)
-	attemptTime := a.now()
-	a.mu.Lock()
-	a.lastRefreshAttempt = attemptTime
-	if err != nil {
-		a.lastRefreshFailed = true
-		a.mu.Unlock()
-		return jwkEntry{}, fmt.Errorf("oidc: refresh JWKS failed: %w", err)
+	call := a.inflight
+	if call == nil {
+		call = &jwksRefreshCall{done: make(chan struct{})}
+		a.inflight = call
+		go a.runJWKSRefresh(call)
 	}
-	a.keys = keys
-	a.fetchedAt = attemptTime
-	a.lastRefreshFailed = false
-	entry, ok := a.keys[kid]
 	a.mu.Unlock()
 
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return jwkEntry{}, fmt.Errorf("oidc: context canceled: %w", ctx.Err())
+	}
+	if err := ctx.Err(); err != nil {
+		return jwkEntry{}, fmt.Errorf("oidc: context canceled: %w", err)
+	}
+	if call.err != nil {
+		return jwkEntry{}, fmt.Errorf("oidc: refresh JWKS failed: %w", call.err)
+	}
+
+	a.mu.RLock()
+	entry, ok := a.keys[kid]
+	a.mu.RUnlock()
 	if !ok {
 		return jwkEntry{}, errors.New("oidc: unknown signing key")
 	}
 	return entry, nil
+}
+
+func (a *OktaAuthenticator) runJWKSRefresh(call *jwksRefreshCall) {
+	fetchTimeout := a.httpClient.Timeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultHTTPTimeout
+	}
+	// Decouple shared JWKS fetch from individual caller cancellation so a disconnected
+	// client cannot abort the refresh and poison the shared RefreshCooldown.
+	fetchCtx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+
+	keys, err := a.fetchJWKS(fetchCtx)
+	attemptTime := a.now()
+
+	a.mu.Lock()
+	a.lastRefreshAttempt = attemptTime
+	if err != nil {
+		a.lastRefreshFailed = true
+	} else {
+		a.keys = keys
+		a.fetchedAt = attemptTime
+		a.lastRefreshFailed = false
+	}
+	a.inflight = nil
+	a.mu.Unlock()
+
+	call.err = err
+	close(call.done)
 }
 
 func (a *OktaAuthenticator) fetchJWKS(ctx context.Context) (map[string]jwkEntry, error) {
