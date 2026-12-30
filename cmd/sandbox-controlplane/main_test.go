@@ -22,10 +22,13 @@ import (
 	internalauth "github.com/agent-farm/agent-farm/internal/auth"
 	"github.com/agent-farm/agent-farm/internal/controlplane"
 	"github.com/agent-farm/agent-farm/internal/identity"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -492,6 +495,40 @@ func TestNewHandlerWithAuthorizer(t *testing.T) {
 		}
 		if strings.Contains(rec.Body.String(), "secret-backend-failure") {
 			t.Fatalf("500 response leaked SAR error details: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("SAR EvaluationError returns 500 with generic message without leaking evaluation error", func(t *testing.T) {
+		svc := newTestControlPlaneService(t)
+		cs := k8sfake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			sar := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+			sar.Status = authorizationv1.SubjectAccessReviewStatus{
+				Allowed:         false,
+				Denied:          false,
+				Reason:          "",
+				EvaluationError: "internal-webhook-policy-crash: dial tcp 10.96.0.42:8443: i/o timeout",
+			}
+			return true, sar, nil
+		})
+		sarAuthorizer, err := internalauth.NewSARAuthorizer(cs.AuthorizationV1().SubjectAccessReviews())
+		if err != nil {
+			t.Fatalf("NewSARAuthorizer: %v", err)
+		}
+		h := NewHandlerWithAuthorizer(svc, auth, sarAuthorizer)
+		rec := doPost(h, "/v1/sandboxes", `{"profile":"go-1.27","name":"box-1"}`)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /v1/sandboxes = %d (%s), want 500", rec.Code, rec.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode error body: %v (%s)", err, rec.Body.String())
+		}
+		if body["error"] != "internal server error" {
+			t.Fatalf("error body = %q, want %q", body["error"], "internal server error")
+		}
+		if strings.Contains(rec.Body.String(), "internal-webhook-policy-crash") || strings.Contains(rec.Body.String(), "10.96.0.42") {
+			t.Fatalf("500 response leaked SAR EvaluationError: %s", rec.Body.String())
 		}
 	})
 

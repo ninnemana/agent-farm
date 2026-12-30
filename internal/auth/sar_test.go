@@ -108,6 +108,58 @@ func TestSARAuthorizer_Authorize(t *testing.T) {
 		}
 	})
 
+	t.Run("evaluation error without Denied returns internal non-permission error", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			sar := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+			sar.Status = authorizationv1.SubjectAccessReviewStatus{
+				Allowed:         false,
+				Denied:          false,
+				Reason:          "",
+				EvaluationError: "webhook timeout contacting opa.internal:8443",
+			}
+			return true, sar, nil
+		})
+
+		authorizer, _ := NewSARAuthorizer(cs.AuthorizationV1().SubjectAccessReviews())
+		err := authorizer.Authorize(context.Background(), caller, attrs)
+		if err == nil {
+			t.Fatal("expected error for EvaluationError response")
+		}
+		if errors.Is(err, controlplane.ErrPermissionDenied) {
+			t.Fatalf("err = %v, must NOT wrap ErrPermissionDenied", err)
+		}
+		if !strings.Contains(err.Error(), "webhook timeout contacting opa.internal:8443") {
+			t.Fatalf("err = %q, expected evaluation error details for server-side logging", err.Error())
+		}
+	})
+
+	t.Run("denied with empty Reason and EvaluationError does not leak EvaluationError", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			sar := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+			sar.Status = authorizationv1.SubjectAccessReviewStatus{
+				Allowed:         false,
+				Denied:          true,
+				Reason:          "",
+				EvaluationError: "secret-internal",
+			}
+			return true, sar, nil
+		})
+
+		authorizer, _ := NewSARAuthorizer(cs.AuthorizationV1().SubjectAccessReviews())
+		err := authorizer.Authorize(context.Background(), caller, attrs)
+		if !errors.Is(err, controlplane.ErrPermissionDenied) {
+			t.Fatalf("err = %v, want ErrPermissionDenied", err)
+		}
+		if strings.Contains(err.Error(), "secret-internal") {
+			t.Fatalf("err = %q, must NOT leak EvaluationError", err.Error())
+		}
+		if !strings.Contains(err.Error(), "subject access review denied") {
+			t.Fatalf("err = %q, expected generic denial reason", err.Error())
+		}
+	})
+
 	t.Run("API error fails closed", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		apiErr := errors.New("apiserver unavailable")

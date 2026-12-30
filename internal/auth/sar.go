@@ -72,11 +72,13 @@ func (a *SARAuthorizer) Authorize(ctx context.Context, caller controlplane.Calle
 	if resp == nil {
 		return errors.New("sar: empty SubjectAccessReview response")
 	}
+	if !resp.Status.Denied && !resp.Status.Allowed {
+		if evalErr := strings.TrimSpace(resp.Status.EvaluationError); evalErr != "" {
+			return fmt.Errorf("auth: subject access review evaluation error: %s", evalErr)
+		}
+	}
 	if resp.Status.Denied || !resp.Status.Allowed {
 		reason := strings.TrimSpace(resp.Status.Reason)
-		if reason == "" {
-			reason = strings.TrimSpace(resp.Status.EvaluationError)
-		}
 		if reason == "" {
 			reason = "subject access review denied"
 		}
