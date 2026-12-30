@@ -447,7 +447,7 @@ func main() {
 				UserName: caller.Subject,
 				Groups:   append([]string(nil), caller.Groups...),
 			}
-			return client.New(impCfg, client.Options{Scheme: scheme})
+			return client.New(impCfg, client.Options{Scheme: scheme, Mapper: k8sClient.RESTMapper()})
 		}
 	}
 	srv := newServer(*listenAddr, NewHandler(svc, auth))

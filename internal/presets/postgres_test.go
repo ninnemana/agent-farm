@@ -630,7 +630,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		}
 
 		// Authority password "+" must not turn into a space and redact spaces in errors.
-		const plusURL = "postgres://ro:+@bad@pg.internal:5432/presets"
+		const plusURL = "postgres://ro:+@pg.internal:5432/presets"
 		registerStub(t, plusURL, &stubState{
 			queryErr: errors.New("connection refused by upstream"),
 		})

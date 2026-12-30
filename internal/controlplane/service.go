@@ -193,6 +193,9 @@ func (s *Service) CreateSandbox(ctx context.Context, caller Caller, req CreateSa
 		return s.createSandboxFromExisting(&existing, caller.Subject)
 	}
 	if !apierrors.IsNotFound(err) {
+		if apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		}
 		return nil, fmt.Errorf("controlplane: get kennel: %w", err)
 	}
 
@@ -223,6 +226,9 @@ func (s *Service) CreateSandbox(ctx context.Context, caller Caller, req CreateSa
 				return s.createSandboxFromExisting(&raced, caller.Subject)
 			}
 			return nil, fmt.Errorf("%w: kennel %s/%s already exists", ErrAlreadyExists, ns, req.Name)
+		}
+		if apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, err)
 		}
 		return nil, fmt.Errorf("controlplane: create kennel: %w", err)
 	}
@@ -289,6 +295,9 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 		if apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
 		}
+		if apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		}
 		return nil, fmt.Errorf("controlplane: get kennel: %w", err)
 	}
 	if kennel.Spec.Owner != caller.Subject {
@@ -307,6 +316,9 @@ func (s *Service) ResumeSandbox(ctx context.Context, caller Caller, req ResumeSa
 		if err := writeClient.Patch(ctx, &kennel, patch); err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+			}
+			if apierrors.IsForbidden(err) {
+				return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, err)
 			}
 			return nil, fmt.Errorf("controlplane: patch kennel operating mode: %w", err)
 		}

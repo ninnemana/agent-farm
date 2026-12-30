@@ -479,4 +479,23 @@ func TestService_TerminatingUserPatchNotFoundAndImpersonation(t *testing.T) {
 	if len(userClientCalls) != 2 || userClientCalls[0] != carol.Subject || userClientCalls[1] != carol.Subject {
 		t.Fatalf("UserClient calls = %v, want [%q, %q]", userClientCalls, carol.Subject, carol.Subject)
 	}
+
+	// 4. Impersonated RBAC / webhook 403 Forbidden errors map to ErrPermissionDenied.
+	forbiddenClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				return apierrors.NewForbidden(agentfarmv1alpha1.GroupVersion.WithResource("kennels").GroupResource(), obj.GetName(), errors.New("denied by webhook"))
+			},
+		}).Build()
+	svcForbidden := &Service{
+		Client: adminCl,
+		UserClient: func(Caller) (client.Client, error) {
+			return forbiddenClient, nil
+		},
+		Minter: minter,
+	}
+	if _, err := svcForbidden.CreateSandbox(ctx, carol, CreateSandboxRequest{Profile: "go", Name: "denied-box"}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("CreateSandbox Forbidden err = %v, want ErrPermissionDenied", err)
+	}
 }
