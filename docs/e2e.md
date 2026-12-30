@@ -83,6 +83,7 @@ The script:
 
 ```sh
 KEEP_CLUSTER=1 ./scripts/e2e-kind.sh
+kind export kubeconfig --name agent-farm-e2e
 kubectl --context kind-agent-farm-e2e -n agent-sandbox-system logs deploy/kennel-operator-controller-manager
 kind delete cluster --name agent-farm-e2e
 ```

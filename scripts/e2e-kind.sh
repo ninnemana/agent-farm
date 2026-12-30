@@ -23,31 +23,32 @@ require_cmd docker
 require_cmd go
 
 KUBECONFIG_FILE="$(mktemp "${TMPDIR:-/tmp}/agent-farm-e2e-kubeconfig.XXXXXX")"
+export KUBECONFIG="${KUBECONFIG_FILE}"
 CREATED_CLUSTER=0
 
 cleanup() {
-  rm -f "${KUBECONFIG_FILE}"
   if [[ "${KEEP_CLUSTER}" == "1" ]]; then
     echo "[e2e-kind] KEEP_CLUSTER=1 set; leaving kind cluster '${CLUSTER_NAME}' running."
+    echo "[e2e-kind] Run 'kind export kubeconfig --name ${CLUSTER_NAME}' to inspect it with kubectl."
+    rm -f "${KUBECONFIG_FILE}"
     return
   fi
   if [[ "${CREATED_CLUSTER}" == "1" ]]; then
     echo "[e2e-kind] Deleting kind cluster '${CLUSTER_NAME}'..."
-    kind delete cluster --name "${CLUSTER_NAME}" || true
+    kind delete cluster --name "${CLUSTER_NAME}" --kubeconfig "${KUBECONFIG_FILE}" || true
   fi
+  rm -f "${KUBECONFIG_FILE}"
 }
 trap cleanup EXIT
 
 if kind get clusters | grep -Fxq "${CLUSTER_NAME}"; then
   echo "[e2e-kind] Reusing existing kind cluster '${CLUSTER_NAME}'."
+  kind get kubeconfig --name "${CLUSTER_NAME}" > "${KUBECONFIG_FILE}"
 else
   echo "[e2e-kind] Creating kind cluster '${CLUSTER_NAME}' from test/e2e/kind/config.yaml..."
-  kind create cluster --name "${CLUSTER_NAME}" --config "${REPO_ROOT}/test/e2e/kind/config.yaml"
   CREATED_CLUSTER=1
+  kind create cluster --name "${CLUSTER_NAME}" --config "${REPO_ROOT}/test/e2e/kind/config.yaml" --kubeconfig "${KUBECONFIG_FILE}"
 fi
-
-kind get kubeconfig --name "${CLUSTER_NAME}" > "${KUBECONFIG_FILE}"
-export KUBECONFIG="${KUBECONFIG_FILE}"
 
 echo "[e2e-kind] Building kennel-operator image '${IMAGE}'..."
 docker build -t "${IMAGE}" "${REPO_ROOT}"
