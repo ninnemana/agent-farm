@@ -1,0 +1,3 @@
+resources:
+- bases/control-plane.agentfarm.dev_kennels.yaml
+- bases/control-plane.agentfarm.dev_users.yaml

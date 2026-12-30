@@ -1,0 +1,42 @@
+# Build artifacts
+/bin
+/obj
+/*.exe
+/*.out
+*.o
+
+# Cilium envtest assets
+.cilium-envtest-assets/
+
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Editor config
+.vscode/
+.idea/
+
+# Agent local files
+.agents/
+
+# Secrets / certs
+certs/
+secrets/
+
+# fubotic (generated Terraform modules)
+fubotic/
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Go
+vendor/
+
+# Test coverage
+*.coverprofile
+
+# Docker
+Dockerfile.local

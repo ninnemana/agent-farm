@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package agentfarm.v1;
+
+option go_package = "github.com/agent-farm/agent-farm/api/proto/v1;agentfarmv1";
+
+// ControlPlaneService defines the request-serving RPC surface that complements
+// the declarative Kennel and User CRDs reconciled by kennel-operator.
+service ControlPlaneService {
+  rpc MintToken(MintTokenRequest) returns (MintTokenResponse);
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+}
+
+message MintTokenRequest {
+  string namespace = 1;
+  string kennel_name = 2;
+  int32 port = 3;
+  string method = 4;
+  string path = 5;
+}
+
+message MintTokenResponse {
+  // Scoped-Token v2 wire format: v2.<kid>.<payload>.<signature>.
+  string token = 1;
+  int64 expires_at_unix = 2;
+}
+
+message CreateSandboxRequest {
+  string profile = 1;
+  string name = 2;
+  string repo_url = 3;
+  string git_ref = 4;
+  repeated string mcp_server_names = 5;
+  repeated string presets = 6;
+}
+
+message CreateSandboxResponse {
+  string namespace = 1;
+  string kennel_name = 2;
+  string token = 3;
+}
+
+message ResumeSandboxRequest {
+  string namespace = 1;
+  string kennel_name = 2;
+}
+
+message ResumeSandboxResponse {
+  string token = 1;
+}

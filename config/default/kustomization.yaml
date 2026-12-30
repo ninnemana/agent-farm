@@ -1,0 +1,6 @@
+namespace: agent-sandbox-system
+namePrefix: kennel-operator-
+resources:
+- ../crd
+- ../rbac
+- ../manager

@@ -1,0 +1,25 @@
+domain: agentfarm.dev
+layout:
+- go.kubebuilder.io/v4
+projectName: agent-farm
+repo: github.com/agent-farm/agent-farm
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: agentfarm.dev
+  group: control-plane
+  kind: Kennel
+  path: github.com/agent-farm/agent-farm/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: false
+  controller: true
+  domain: agentfarm.dev
+  group: control-plane
+  kind: User
+  path: github.com/agent-farm/agent-farm/api/v1alpha1
+  version: v1alpha1
+version: "3"

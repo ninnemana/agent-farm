@@ -1,0 +1,48 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /advise-control-plane-agentfarm-dev-v1alpha1-kennel
+  failurePolicy: Ignore
+  name: advisory.kennel.agentfarm.dev
+  rules:
+  - apiGroups:
+    - control-plane.agentfarm.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - kennels
+  sideEffects: None
+  timeoutSeconds: 10
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-control-plane-agentfarm-dev-v1alpha1-kennel
+  failurePolicy: Fail
+  name: security.kennel.agentfarm.dev
+  rules:
+  - apiGroups:
+    - control-plane.agentfarm.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - kennels
+  sideEffects: None
+  timeoutSeconds: 10
