@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -21,9 +23,13 @@ type fakeRecordPurger struct {
 	uids   []string
 	purged []string
 	err    error
+	onList func(ctx context.Context)
 }
 
-func (f *fakeRecordPurger) ListKennelUIDs(_ context.Context) ([]string, error) {
+func (f *fakeRecordPurger) ListKennelUIDs(ctx context.Context) ([]string, error) {
+	if f.onList != nil {
+		f.onList(ctx)
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -184,5 +190,129 @@ func TestSweepStaleRecords(t *testing.T) {
 	}
 	if !reflect.DeepEqual(store.purged, want) {
 		t.Fatalf("store.purged = %v, want %v", store.purged, want)
+	}
+}
+
+func TestSweepOrphanNamespaces_EmptyUIDAndConflictSkipped(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	oldTime := metav1.NewTime(now.Add(-48 * time.Hour))
+	orphanLabels := map[string]string{
+		ManagedByLabel:       ManagedByValue,
+		OrphanCandidateLabel: "true",
+	}
+
+	objs := []client.Object{
+		// Skipped: empty UID must not be passed to Delete.
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: "u-empty-uid", UID: "", Labels: orphanLabels, CreationTimestamp: oldTime},
+		},
+		// Skipped cleanly on 409 Conflict from UID precondition mismatch.
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: "u-conflict", UID: "uid-conflict", Labels: orphanLabels, CreationTimestamp: oldTime},
+		},
+		// Still deleted after empty-UID and 409-Conflict skips.
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: "u-qualifies", UID: "uid-qualifies", Labels: orphanLabels, CreationTimestamp: oldTime},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme corev1: %v", err)
+	}
+	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme v1alpha1: %v", err)
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objs...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == "u-empty-uid" {
+					t.Errorf("Delete should not be called for namespace with empty UID")
+				}
+				if obj.GetName() == "u-conflict" {
+					return apierrors.NewConflict(
+						schema.GroupResource{Resource: "namespaces"},
+						obj.GetName(),
+						errors.New("UID precondition failed"),
+					)
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	deleted, err := SweepOrphanNamespaces(context.Background(), cl, now, DefaultOrphanGracePeriod)
+	if err != nil {
+		t.Fatalf("SweepOrphanNamespaces failed: %v", err)
+	}
+	want := []string{"u-qualifies"}
+	if !reflect.DeepEqual(deleted, want) {
+		t.Fatalf("deleted = %v, want %v", deleted, want)
+	}
+
+	// Verify u-empty-uid and u-conflict still exist, while u-qualifies was deleted.
+	for _, preserved := range []string{"u-empty-uid", "u-conflict"} {
+		var ns corev1.Namespace
+		if err := cl.Get(context.Background(), types.NamespacedName{Name: preserved}, &ns); err != nil {
+			t.Fatalf("expected %q to remain after skip, Get err = %v", preserved, err)
+		}
+	}
+	var gone corev1.Namespace
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: "u-qualifies"}, &gone); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected u-qualifies to be deleted, Get err = %v", err)
+	}
+}
+
+func TestSweepStaleRecords_ListsStoredUIDsBeforeLiveKennels(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme corev1: %v", err)
+	}
+	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme v1alpha1: %v", err)
+	}
+
+	var order []string
+	var cl client.Client
+	cl = fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*agentfarmv1alpha1.KennelList); ok {
+					order = append(order, "list-k8s")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	store := &fakeRecordPurger{
+		uids: []string{"uid-stale", "uid-created-concurrently"},
+		onList: func(ctx context.Context) {
+			order = append(order, "list-store")
+			// Simulate a Kennel that exists by the time k8s is listed (created right around ListKennelUIDs).
+			if err := cl.Create(ctx, &agentfarmv1alpha1.Kennel{
+				ObjectMeta: metav1.ObjectMeta{Name: "k-new", Namespace: "u-a", UID: "uid-created-concurrently"},
+				Spec:       agentfarmv1alpha1.KennelSpec{Profile: "go", Owner: "okta|a"},
+			}); err != nil {
+				t.Errorf("concurrent Kennel create failed: %v", err)
+			}
+		},
+	}
+
+	purged, err := SweepStaleRecords(context.Background(), cl, store)
+	if err != nil {
+		t.Fatalf("SweepStaleRecords failed: %v", err)
+	}
+	wantOrder := []string{"list-store", "list-k8s"}
+	if !reflect.DeepEqual(order, wantOrder) {
+		t.Fatalf("call order = %v, want %v", order, wantOrder)
+	}
+	wantPurged := []string{"uid-stale"}
+	if !reflect.DeepEqual(purged, wantPurged) {
+		t.Fatalf("purged = %v, want %v", purged, wantPurged)
 	}
 }

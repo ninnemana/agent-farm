@@ -77,10 +77,13 @@ func SweepOrphanNamespaces(ctx context.Context, c client.Client, now time.Time, 
 		if ns.CreationTimestamp.IsZero() || now.Sub(ns.CreationTimestamp.Time) < minAge {
 			continue
 		}
+		if ns.UID == "" {
+			continue
+		}
 
 		uid := ns.UID
 		if err := c.Delete(ctx, ns, client.Preconditions{UID: &uid}); err != nil {
-			if apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				continue
 			}
 			return nil, fmt.Errorf("controlplane: delete orphan namespace %q: %w", ns.Name, err)
@@ -102,6 +105,13 @@ func SweepStaleRecords(ctx context.Context, c client.Client, store RecordPurger)
 		return nil, errors.New("controlplane: record purger is nil")
 	}
 
+	// Snapshot stored UIDs before listing live Kennels so a Kennel created
+	// concurrently after ListKennelUIDs cannot be misclassified as stale.
+	storedUIDs, err := store.ListKennelUIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("controlplane: list stored kennel UIDs: %w", err)
+	}
+
 	var kennels agentfarmv1alpha1.KennelList
 	if err := c.List(ctx, &kennels); err != nil {
 		return nil, fmt.Errorf("controlplane: list kennels: %w", err)
@@ -112,11 +122,6 @@ func SweepStaleRecords(ctx context.Context, c client.Client, store RecordPurger)
 		if uid := string(kennels.Items[i].UID); uid != "" {
 			liveUIDs[uid] = struct{}{}
 		}
-	}
-
-	storedUIDs, err := store.ListKennelUIDs(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("controlplane: list stored kennel UIDs: %w", err)
 	}
 
 	staleSet := make(map[string]struct{})
