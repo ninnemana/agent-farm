@@ -12,12 +12,15 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	internalauth "github.com/agent-farm/agent-farm/internal/auth"
 	"github.com/agent-farm/agent-farm/internal/controlplane"
 	"github.com/agent-farm/agent-farm/internal/identity"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -495,8 +498,36 @@ func newServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
+func newMetricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.Handler())
+	return mux
+}
+
+func newMetricsServer(addr string) *http.Server {
+	return newServer(addr, newMetricsHandler())
+}
+
+func publishRouterKeys(ctx context.Context, k8sClient client.Client, minter *controlplane.TokenMinter, namespace, prefix, routerDeployment string) (string, error) {
+	ring, err := controlplane.NewKeyRing(controlplane.KeyRingEntry{
+		KID:       minter.KeyID(),
+		PublicKey: minter.PublicKey(),
+	})
+	if err != nil {
+		return "", err
+	}
+	publisher := &controlplane.KeyRingPublisher{
+		Client:           k8sClient,
+		Namespace:        namespace,
+		NamePrefix:       prefix,
+		RouterDeployment: routerDeployment,
+	}
+	return publisher.Publish(ctx, ring)
+}
+
 func main() {
 	listenAddr := flag.String("listen-addr", ":8080", "HTTP listen address")
+	metricsAddr := flag.String("metrics-addr", ":9090", "Separate HTTP listen address for Prometheus /metrics (\"0\" disables)")
 	signingKeyFile := flag.String("signing-key-file", "", "Path to JSON signing key file {\"kid\":\"...\",\"privateKey\":\"...\"}")
 	kid := flag.String("kid", "ephemeral-v2", "Key ID used when --allow-ephemeral-key=true and --signing-key-file is empty")
 	allowEphemeral := flag.Bool("allow-ephemeral-key", false, "Allow generating an ephemeral Ed25519 signing key when --signing-key-file is omitted")
@@ -508,6 +539,13 @@ func main() {
 	enableSAR := flag.Bool("enable-sar", false, "Enable Kubernetes SubjectAccessReview checks on /v1/sandboxes, /v1/sandboxes/resume, and /v1/tokens/mint")
 	tokenTTL := flag.Duration("token-ttl", controlplane.DefaultTokenTTL, "Lifetime of minted Scoped-Token v2 tokens")
 	impersonateCaller := flag.Bool("impersonate-caller", false, "Use per-caller Kubernetes impersonation for user-scoped Kennel writes (CreateSandbox, ResumeSandbox)")
+	publishKeys := flag.Bool("publish-router-keys", false, "Publish the active signing key public key set to a versioned ConfigMap on startup")
+	routerKeysNamespace := flag.String("router-keys-namespace", controlplane.DefaultRouterKeysNamespace, "Namespace for published router verification key ConfigMaps")
+	routerKeysPrefix := flag.String("router-keys-prefix", controlplane.DefaultRouterKeysPrefix, "Name prefix for versioned router verification key ConfigMaps")
+	routerDeployment := flag.String("router-deployment", "", "Optional sandbox-router Deployment name to annotate when router verification keys ConfigMap changes")
+	enableOrphanSweeper := flag.Bool("enable-orphan-sweeper", false, "Run periodic background orphan namespace sweeper")
+	orphanSweepInterval := flag.Duration("orphan-sweep-interval", controlplane.DefaultOrphanSweepInterval, "Interval between background orphan namespace sweeps")
+	orphanGracePeriod := flag.Duration("orphan-grace-period", controlplane.DefaultOrphanGracePeriod, "Minimum age before an orphan namespace is eligible for deletion")
 
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
@@ -515,6 +553,17 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logging)))
 	logger := ctrl.Log.WithName("sandbox-controlplane")
+
+	if *enableOrphanSweeper {
+		if *orphanSweepInterval <= 0 {
+			logger.Error(errors.New("--orphan-sweep-interval must be positive"), "Invalid orphan sweeper configuration")
+			os.Exit(1)
+		}
+		if *orphanGracePeriod < 0 {
+			logger.Error(errors.New("--orphan-grace-period must be non-negative"), "Invalid orphan sweeper configuration")
+			os.Exit(1)
+		}
+	}
 
 	minter, err := buildMinter(*signingKeyFile, *kid, *allowEphemeral, *tokenTTL)
 	if err != nil {
@@ -544,6 +593,10 @@ func main() {
 		logger.Error(err, "Register core/v1 scheme")
 		os.Exit(1)
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Register apps/v1 scheme")
+		os.Exit(1)
+	}
 	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
 		logger.Error(err, "Register agentfarm v1alpha1 scheme")
 		os.Exit(1)
@@ -568,6 +621,30 @@ func main() {
 		}
 	}
 
+	sigCtx := ctrl.SetupSignalHandler()
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+
+	if *publishKeys {
+		publishCtx, cancelPublish := context.WithTimeout(runCtx, 30*time.Second)
+		cmName, err := publishRouterKeys(publishCtx, k8sClient, minter, *routerKeysNamespace, *routerKeysPrefix, *routerDeployment)
+		cancelPublish()
+		if err != nil {
+			logger.Error(err, "Publish router verification keys ConfigMap")
+			os.Exit(1)
+		}
+		effectiveNS := *routerKeysNamespace
+		if effectiveNS == "" {
+			effectiveNS = controlplane.DefaultRouterKeysNamespace
+		}
+		logger.Info("Published router verification keys ConfigMap",
+			"namespace", effectiveNS,
+			"configMap", cmName,
+			"routerDeployment", *routerDeployment,
+			"kid", minter.KeyID(),
+		)
+	}
+
 	svc := &controlplane.Service{
 		Client: k8sClient,
 		Minter: minter,
@@ -584,28 +661,84 @@ func main() {
 	}
 	srv := newServer(*listenAddr, NewHandlerWithAuthorizer(svc, auth, authz))
 
-	ctx := ctrl.SetupSignalHandler()
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 3)
+	var srvWG sync.WaitGroup
+	var bgWG sync.WaitGroup
+
+	if *enableOrphanSweeper {
+		sweeper := &controlplane.OrphanSweeperRunner{
+			Client:      k8sClient,
+			Interval:    *orphanSweepInterval,
+			GracePeriod: *orphanGracePeriod,
+			Logger:      logger.WithName("orphan-sweeper"),
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			logger.Info("Starting orphan namespace sweeper",
+				"interval", *orphanSweepInterval,
+				"gracePeriod", *orphanGracePeriod,
+			)
+			if err := sweeper.Start(runCtx); err != nil {
+				errCh <- fmt.Errorf("orphan sweeper: %w", err)
+			}
+		}()
+	}
+
+	var metricsSrv *http.Server
+	if addr := strings.TrimSpace(*metricsAddr); addr != "" && addr != "0" {
+		metricsSrv = newMetricsServer(addr)
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			logger.Info("Starting sandbox-controlplane metrics server", "metricsAddr", addr)
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics server: %w", err)
+			}
+		}()
+	}
+
+	srvWG.Add(1)
 	go func() {
+		defer srvWG.Done()
 		logger.Info("Starting sandbox-controlplane HTTP server", "listenAddr", *listenAddr, "kid", minter.KeyID())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			errCh <- fmt.Errorf("HTTP server: %w", err)
 		}
-		close(errCh)
 	}()
 
+	var runErr error
 	select {
 	case err := <-errCh:
-		if err != nil {
-			logger.Error(err, "HTTP server failed")
-			os.Exit(1)
+		runErr = err
+	case <-runCtx.Done():
+	}
+
+	cancelRun()
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+
+	var shutdownErr error
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error(err, "Graceful HTTP shutdown failed")
+		shutdownErr = errors.Join(shutdownErr, err)
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Error(err, "Graceful metrics server shutdown failed")
+			shutdownErr = errors.Join(shutdownErr, err)
 		}
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error(err, "Graceful HTTP shutdown failed")
-			os.Exit(1)
-		}
+	}
+
+	srvWG.Wait()
+	bgWG.Wait()
+
+	if runErr != nil {
+		logger.Error(runErr, "Control-plane component failed")
+		os.Exit(1)
+	}
+	if shutdownErr != nil {
+		os.Exit(1)
 	}
 }
