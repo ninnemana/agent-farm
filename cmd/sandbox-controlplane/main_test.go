@@ -665,3 +665,89 @@ func TestBuildAuthenticator(t *testing.T) {
 		}
 	})
 }
+
+func TestMetricsHandlerAndServer(t *testing.T) {
+	handler := newMetricsHandler()
+
+	// GET /metrics returns 200 OK with Prometheus exposition format.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.Contains(ct, "text/plain") && !strings.Contains(ct, "openmetrics") {
+		t.Fatalf("GET /metrics Content-Type = %q, want Prometheus exposition type", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "# HELP") || !strings.Contains(body, "# TYPE") {
+		t.Fatalf("GET /metrics body does not look like Prometheus exposition format: %q", body[:min(len(body), 200)])
+	}
+
+	// POST /metrics is rejected with 405 Method Not Allowed.
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /metrics status = %d, want 405", postRec.Code)
+	}
+
+	// Unrelated path returns 404.
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /healthz on metrics mux status = %d, want 404", notFoundRec.Code)
+	}
+
+	// newMetricsServer enforces explicit HTTP timeouts.
+	srv := newMetricsServer(":9090")
+	if srv.Addr != ":9090" {
+		t.Fatalf("metrics server Addr = %q, want :9090", srv.Addr)
+	}
+	if srv.ReadHeaderTimeout != 10*time.Second ||
+		srv.ReadTimeout != 30*time.Second ||
+		srv.WriteTimeout != 30*time.Second ||
+		srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("unexpected metrics server timeouts: %+v", srv)
+	}
+	if srv.Handler == nil {
+		t.Fatal("metrics server Handler is nil")
+	}
+
+	// Main API handler must NOT expose /metrics.
+	svc := newTestControlPlaneService(t)
+	apiHandler := NewHandlerWithAuthorizer(svc, nil, nil)
+	apiRec := httptest.NewRecorder()
+	apiHandler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if apiRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /metrics on API handler status = %d, want 404", apiRec.Code)
+	}
+}
+
+func TestPublishRouterKeys_StartupHelper(t *testing.T) {
+	svc := newTestControlPlaneService(t)
+	cmName, err := publishRouterKeys(
+		context.Background(),
+		svc.Client,
+		svc.Minter,
+		controlplane.DefaultRouterKeysNamespace,
+		controlplane.DefaultRouterKeysPrefix,
+		"",
+	)
+	if err != nil {
+		t.Fatalf("publishRouterKeys failed: %v", err)
+	}
+	if !strings.HasPrefix(cmName, controlplane.DefaultRouterKeysPrefix) {
+		t.Fatalf("cmName = %q, want prefix %q", cmName, controlplane.DefaultRouterKeysPrefix)
+	}
+	var cm corev1.ConfigMap
+	if err := svc.Client.Get(context.Background(), types.NamespacedName{
+		Namespace: controlplane.DefaultRouterKeysNamespace,
+		Name:      cmName,
+	}, &cm); err != nil {
+		t.Fatalf("Get published ConfigMap: %v", err)
+	}
+	if cm.Data[controlplane.DefaultRouterKeysDataKey] == "" {
+		t.Fatal("published ConfigMap missing keys.json")
+	}
+}
