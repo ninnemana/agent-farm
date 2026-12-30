@@ -192,3 +192,91 @@ func TestClientOversizedBodyAndNonJSONError(t *testing.T) {
 		t.Fatalf("expected HTTP 502 Bad Gateway in stderr, got %q", stderrHTML.String())
 	}
 }
+
+func TestHelpNeverLeaksBearerToken(t *testing.T) {
+	const envSecret = "env-bearer-secret-do-not-leak-123"
+	const flagSecret = "flag-bearer-secret-do-not-leak-456"
+
+	subcommands := []string{"login", "create", "list", "connect", "why", "doctor"}
+	env := map[string]string{
+		"AGENTFARM_TOKEN": envSecret,
+	}
+
+	cases := [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"--token", flagSecret, "--help"},
+	}
+	for _, sub := range subcommands {
+		cases = append(cases,
+			[]string{sub, "--help"},
+			[]string{sub, "-h"},
+			[]string{"help", sub},
+			[]string{"--token", flagSecret, sub, "--help"},
+			[]string{"--token", flagSecret, "help", sub},
+		)
+	}
+
+	for _, args := range cases {
+		app, stdout, stderr := newTestApp(env, nil)
+		code := app.Run(context.Background(), args)
+		if code != 0 {
+			t.Fatalf("args %v: expected exit 0, got %d; stderr=%q", args, code, stderr.String())
+		}
+		combined := stdout.String() + "\n" + stderr.String()
+		if strings.Contains(combined, envSecret) {
+			t.Fatalf("args %v: AGENTFARM_TOKEN leaked in help output:\n%s", args, combined)
+		}
+		if strings.Contains(combined, flagSecret) {
+			t.Fatalf("args %v: --token flag value leaked in help output:\n%s", args, combined)
+		}
+	}
+}
+
+func TestTokenPrecedenceEnvGlobalSubcommand(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(OnboardUserResponse{
+			Name:      "u-abc",
+			Namespace: "u-abc",
+			Subject:   "okta|alice",
+			Email:     "alice@example.com",
+		})
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		"AGENTFARM_CONTROLPLANE_URL": srv.URL,
+		"AGENTFARM_TOKEN":            "env-tok",
+	}
+
+	// 1. Env var used when no --token flag passed
+	app1, _, stderr1 := newTestApp(env, srv.Client())
+	if code := app1.Run(context.Background(), []string{"login"}); code != 0 {
+		t.Fatalf("env token: expected exit 0, got %d; stderr=%q", code, stderr1.String())
+	}
+	if gotAuth != "Bearer env-tok" {
+		t.Fatalf("env token: got %q, want %q", gotAuth, "Bearer env-tok")
+	}
+
+	// 2. Global --token overrides env var
+	app2, _, stderr2 := newTestApp(env, srv.Client())
+	if code := app2.Run(context.Background(), []string{"--token", "global-tok", "login"}); code != 0 {
+		t.Fatalf("global token: expected exit 0, got %d; stderr=%q", code, stderr2.String())
+	}
+	if gotAuth != "Bearer global-tok" {
+		t.Fatalf("global token: got %q, want %q", gotAuth, "Bearer global-tok")
+	}
+
+	// 3. Subcommand --token overrides both global --token and env var
+	app3, _, stderr3 := newTestApp(env, srv.Client())
+	if code := app3.Run(context.Background(), []string{"--token", "global-tok", "login", "--token", "sub-tok"}); code != 0 {
+		t.Fatalf("subcommand token: expected exit 0, got %d; stderr=%q", code, stderr3.String())
+	}
+	if gotAuth != "Bearer sub-tok" {
+		t.Fatalf("subcommand token: got %q, want %q", gotAuth, "Bearer sub-tok")
+	}
+}

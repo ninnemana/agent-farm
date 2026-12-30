@@ -145,7 +145,7 @@ func (a *App) defaultCommonOptions() commonOptions {
 
 func (c *commonOptions) bindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.controlplaneURL, "controlplane-url", c.controlplaneURL, "sandbox-controlplane base URL (env: AGENTFARM_CONTROLPLANE_URL)")
-	fs.StringVar(&c.token, "token", c.token, "Bearer token for sandbox-controlplane (env: AGENTFARM_TOKEN)")
+	fs.Var(secretStringFlag{target: &c.token}, "token", "Bearer `token` for sandbox-controlplane (env: AGENTFARM_TOKEN)")
 	fs.StringVar(&c.kubeconfig, "kubeconfig", c.kubeconfig, "Path to kubeconfig file (env: KUBECONFIG)")
 	fs.StringVar(&c.namespace, "namespace", c.namespace, "Target Kubernetes namespace")
 	fs.StringVar(&c.namespace, "n", c.namespace, "Target Kubernetes namespace (shorthand)")
@@ -299,6 +299,21 @@ func isFlagTerminator(fs *flag.FlagSet, rest []string, consumed int) bool {
 		}
 	}
 	return true
+}
+
+// secretStringFlag binds a sensitive string flag without exposing its current
+// value via flag.Flag.DefValue or Value.String() (e.g. in fs.PrintDefaults()).
+type secretStringFlag struct {
+	target *string
+}
+
+func (s secretStringFlag) String() string {
+	return ""
+}
+
+func (s secretStringFlag) Set(val string) error {
+	*s.target = val
+	return nil
 }
 
 type stringListFlag []string
