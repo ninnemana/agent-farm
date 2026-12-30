@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"os"
 	"strings"
 
 	"github.com/agent-farm/agent-farm/internal/operator"
+	"github.com/agent-farm/agent-farm/internal/presets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -23,6 +25,8 @@ func main() {
 	flag.BoolVar(&options.EnableTenantRBAC, "enable-tenant-rbac", false, "Create tenant and team-lead Roles/RoleBindings in user namespaces")
 	flag.BoolVar(&options.EnableInternalNetworkPolicy, "enable-internal-network-policy", false, "Allow router ingress, DNS, and LLM gateway egress in user namespaces")
 	flag.StringVar(&options.LLMNamespace, "llm-namespace", "", "Namespace for agentgateway key hash ConfigMaps (defaults to llm)")
+	presetsDBURLFile := flag.String("presets-db-url-file", "", "Path to Secret-mounted file containing the read-only Postgres connection URL (falls back to AGENTFARM_DB_URL)")
+	presetsDBDriver := flag.String("presets-db-driver", "pgx", "SQL driver name for the read-only presets database")
 	certDir := flag.String("webhook-cert-dir", "", "Enable admission using tls.crt and tls.key from this directory")
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
@@ -46,6 +50,26 @@ func main() {
 	}
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logging)))
 	logger := ctrl.Log.WithName("setup")
+
+	dbURL, err := presets.LoadDBURLFromFileOrEnv(*presetsDBURLFile)
+	if err != nil {
+		if !errors.Is(err, presets.ErrDBURLNotConfigured) {
+			logger.Error(err, "Load presets database URL")
+			os.Exit(1)
+		}
+	} else {
+		store, err := presets.OpenReadOnly(*presetsDBDriver, dbURL)
+		if err != nil {
+			logger.Error(err, "Open presets database")
+			os.Exit(1)
+		}
+		defer func() {
+			if err := store.Close(); err != nil {
+				logger.Error(err, "Close presets database")
+			}
+		}()
+		options.Presets = store
+	}
 
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
