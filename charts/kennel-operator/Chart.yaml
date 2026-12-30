@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kennel-operator
+description: Kubernetes operator reconciling Agent Farm User and Kennel resources
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

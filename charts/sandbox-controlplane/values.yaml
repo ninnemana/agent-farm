@@ -1,0 +1,107 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/agent-farm/sandbox-controlplane
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+listenAddr: ":8080"
+metricsAddr: ":9090"
+tokenTTL: "1h"
+
+signingKey:
+  existingSecret: "sandbox-controlplane-signing-key"
+  secretKey: "key.json"
+  allowEphemeral: false
+  kid: ""
+
+bearerTokens:
+  existingSecret: ""
+  secretKey: "tokens.json"
+
+okta:
+  issuer: ""
+  audience: ""
+  clientID: ""
+  groupsClaim: "groups"
+
+enableSAR: true
+impersonateCaller: true
+
+orphanSweeper:
+  enabled: true
+  interval: "15m"
+  minAge: "24h"
+
+routerKeys:
+  enabled: false
+  configMapPrefix: "agentfarm-router-keys"
+  rolloutDeployment: ""
+
+externalSecrets:
+  enabled: false
+  refreshInterval: "1h"
+  secretStoreRef:
+    name: "agentfarm-secret-store"
+    kind: "ClusterSecretStore"
+  signingKeyRemoteRef:
+    key: "agentfarm/sandbox-controlplane/signing-key"
+    property: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+  metricsPort: 9090
+  metricsTargetPort: 9090
+
+networkPolicy:
+  enabled: true
+  ingressFrom: []
+  metricsFrom: []
+  kubeAPIPort: 6443
+  kubeAPICIDR: ""
+  httpsEgressCIDRs: []
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+extraArgs: []

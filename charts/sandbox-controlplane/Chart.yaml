@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sandbox-controlplane
+description: Request-serving HTTP control plane for Agent Farm onboarding, Kennel management, and Scoped-Token v2 minting
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
