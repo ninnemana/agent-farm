@@ -525,6 +525,16 @@ func publishRouterKeys(ctx context.Context, k8sClient client.Client, minter *con
 	return publisher.Publish(ctx, ring)
 }
 
+func validateOrphanSweeperConfig(interval, gracePeriod time.Duration) error {
+	if interval <= 0 {
+		return errors.New("--orphan-sweep-interval must be positive")
+	}
+	if gracePeriod <= 0 {
+		return errors.New("--orphan-grace-period must be positive")
+	}
+	return nil
+}
+
 func main() {
 	listenAddr := flag.String("listen-addr", ":8080", "HTTP listen address")
 	metricsAddr := flag.String("metrics-addr", ":9090", "Separate HTTP listen address for Prometheus /metrics (\"0\" disables)")
@@ -555,12 +565,8 @@ func main() {
 	logger := ctrl.Log.WithName("sandbox-controlplane")
 
 	if *enableOrphanSweeper {
-		if *orphanSweepInterval <= 0 {
-			logger.Error(errors.New("--orphan-sweep-interval must be positive"), "Invalid orphan sweeper configuration")
-			os.Exit(1)
-		}
-		if *orphanGracePeriod < 0 {
-			logger.Error(errors.New("--orphan-grace-period must be non-negative"), "Invalid orphan sweeper configuration")
+		if err := validateOrphanSweeperConfig(*orphanSweepInterval, *orphanGracePeriod); err != nil {
+			logger.Error(err, "Invalid orphan sweeper configuration")
 			os.Exit(1)
 		}
 	}

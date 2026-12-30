@@ -971,20 +971,12 @@ func TestSandboxControlplaneChartDefaultValues(t *testing.T) {
 		t.Errorf("ClusterRole missing users/groups impersonate rule when impersonateCaller=true")
 	}
 
-	roles := findDocsByKind(docs, "Role")
-	if len(roles) != 1 {
-		t.Fatalf("expected 1 namespaced Role, got %d", len(roles))
+	// router-keys Role and RoleBinding must not render when routerKeys.enabled=false (default).
+	if roles := findDocsByKind(docs, "Role"); len(roles) != 0 {
+		t.Fatalf("expected 0 namespaced Roles when routerKeys.enabled=false, got %d", len(roles))
 	}
-	var role rbacv1.Role
-	if err := yaml.Unmarshal(roles[0].Raw, &role); err != nil {
-		t.Fatalf("unmarshal Role: %v", err)
-	}
-	assertNoWildcardsOrEscalation(t, role.Name, role.Rules, false)
-	if !hasRule(role.Rules, "", "configmaps", "get", "create", "patch") {
-		t.Errorf("namespaced Role missing configmaps rule for router-keys")
-	}
-	if hasRule(role.Rules, "apps", "deployments", "patch") {
-		t.Errorf("namespaced Role must not grant deployments patch when routerKeys.rolloutDeployment is empty")
+	if roleBindings := findDocsByKind(docs, "RoleBinding"); len(roleBindings) != 0 {
+		t.Fatalf("expected 0 namespaced RoleBindings when routerKeys.enabled=false, got %d", len(roleBindings))
 	}
 
 	// Verify NetworkPolicy.
@@ -1109,11 +1101,37 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 	}
 	assertNoWildcardsOrEscalation(t, cr.Name, cr.Rules, false)
 
-	// Namespaced Role must grant deployments get/patch scoped to sandbox-router.
+	// Namespaced Role & RoleBinding must render when routerKeys.enabled=true,
+	// granting only create/get on configmaps and scoped deployments get/patch.
 	roles := findDocsByKind(docs, "Role")
+	if len(roles) != 1 {
+		t.Fatalf("expected 1 namespaced Role when routerKeys.enabled=true, got %d", len(roles))
+	}
+	roleBindings := findDocsByKind(docs, "RoleBinding")
+	if len(roleBindings) != 1 {
+		t.Fatalf("expected 1 namespaced RoleBinding when routerKeys.enabled=true, got %d", len(roleBindings))
+	}
 	var role rbacv1.Role
 	if err := yaml.Unmarshal(roles[0].Raw, &role); err != nil {
 		t.Fatalf("unmarshal Role: %v", err)
+	}
+	assertNoWildcardsOrEscalation(t, role.Name, role.Rules, false)
+	if !hasRule(role.Rules, "", "configmaps", "create", "get") {
+		t.Errorf("namespaced Role missing configmaps create+get rule for router-keys: %+v", role.Rules)
+	}
+	for _, forbiddenVerb := range []string{"list", "watch", "update", "patch"} {
+		if hasRule(role.Rules, "", "configmaps", forbiddenVerb) {
+			t.Errorf("namespaced Role must not grant configmaps verb %q: %+v", forbiddenVerb, role.Rules)
+		}
+	}
+	for _, r := range role.Rules {
+		if slices.Contains(r.APIGroups, "") && slices.Contains(r.Resources, "configmaps") {
+			gotVerbs := append([]string(nil), r.Verbs...)
+			sort.Strings(gotVerbs)
+			if !slices.Equal(gotVerbs, []string{"create", "get"}) {
+				t.Errorf("namespaced Role configmaps verbs = %v, want [create get]", gotVerbs)
+			}
+		}
 	}
 	foundRollout := false
 	for _, r := range role.Rules {
@@ -1195,5 +1213,17 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 	disabledRoles := findDocsByKind(disabledDocs, "Role")
 	if len(disabledRoles) != 1 || disabledRoles[0].Namespace != "router-ns" {
 		t.Errorf("expected router-keys Role in custom namespace router-ns, got %+v", disabledRoles)
+	} else {
+		var disabledRole rbacv1.Role
+		if err := yaml.Unmarshal(disabledRoles[0].Raw, &disabledRole); err != nil {
+			t.Fatalf("unmarshal disabled Role: %v", err)
+		}
+		if hasRule(disabledRole.Rules, "apps", "deployments", "patch") {
+			t.Errorf("namespaced Role must not grant deployments patch when routerKeys.rolloutDeployment is empty")
+		}
+	}
+	disabledRoleBindings := findDocsByKind(disabledDocs, "RoleBinding")
+	if len(disabledRoleBindings) != 1 || disabledRoleBindings[0].Namespace != "router-ns" {
+		t.Errorf("expected router-keys RoleBinding in custom namespace router-ns, got %+v", disabledRoleBindings)
 	}
 }

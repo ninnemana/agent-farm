@@ -668,6 +668,7 @@ func TestBuildAuthenticator(t *testing.T) {
 
 func TestMetricsHandlerAndServer(t *testing.T) {
 	handler := newMetricsHandler()
+	controlplane.RecordTokenMint(controlplane.TokenMintResultSuccess)
 
 	// GET /metrics returns 200 OK with Prometheus exposition format.
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -683,6 +684,9 @@ func TestMetricsHandlerAndServer(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "# HELP") || !strings.Contains(body, "# TYPE") {
 		t.Fatalf("GET /metrics body does not look like Prometheus exposition format: %q", body[:min(len(body), 200)])
+	}
+	if !strings.Contains(body, "agentfarm_token_mint_total") || !strings.Contains(body, `agentfarm_token_mint_total{result="success"}`) {
+		t.Fatalf("GET /metrics body missing agentfarm_token_mint_total series: %q", body)
 	}
 
 	// POST /metrics is rejected with 405 Method Not Allowed.
@@ -749,5 +753,64 @@ func TestPublishRouterKeys_StartupHelper(t *testing.T) {
 	}
 	if cm.Data[controlplane.DefaultRouterKeysDataKey] == "" {
 		t.Fatal("published ConfigMap missing keys.json")
+	}
+}
+
+func TestValidateOrphanSweeperConfig(t *testing.T) {
+	cases := []struct {
+		name        string
+		interval    time.Duration
+		gracePeriod time.Duration
+		wantErr     string
+	}{
+		{
+			name:        "zero grace period rejected",
+			interval:    15 * time.Minute,
+			gracePeriod: 0,
+			wantErr:     "--orphan-grace-period must be positive",
+		},
+		{
+			name:        "negative grace period rejected",
+			interval:    15 * time.Minute,
+			gracePeriod: -1 * time.Second,
+			wantErr:     "--orphan-grace-period must be positive",
+		},
+		{
+			name:        "zero interval rejected",
+			interval:    0,
+			gracePeriod: time.Hour,
+			wantErr:     "--orphan-sweep-interval must be positive",
+		},
+		{
+			name:        "negative interval rejected",
+			interval:    -5 * time.Second,
+			gracePeriod: time.Hour,
+			wantErr:     "--orphan-sweep-interval must be positive",
+		},
+		{
+			name:        "positive values accepted",
+			interval:    time.Second,
+			gracePeriod: time.Second,
+		},
+		{
+			name:        "defaults accepted",
+			interval:    controlplane.DefaultOrphanSweepInterval,
+			gracePeriod: controlplane.DefaultOrphanGracePeriod,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateOrphanSweeperConfig(tc.interval, tc.gracePeriod)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateOrphanSweeperConfig(%v, %v) unexpected error: %v", tc.interval, tc.gracePeriod, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateOrphanSweeperConfig(%v, %v) error = %v, want substring %q", tc.interval, tc.gracePeriod, err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -61,6 +61,7 @@ subjects:
 - kind: ServiceAccount
   name: {{ include "sandbox-controlplane.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
+{{- if .Values.routerKeys.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -77,10 +78,6 @@ rules:
   verbs:
   - create
   - get
-  - list
-  - patch
-  - update
-  - watch
 {{- if .Values.routerKeys.rolloutDeployment }}
 - apiGroups:
   - apps
@@ -108,3 +105,4 @@ subjects:
 - kind: ServiceAccount
   name: {{ include "sandbox-controlplane.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
+{{- end }}
