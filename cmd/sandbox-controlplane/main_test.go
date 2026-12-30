@@ -3,7 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
+	internalauth "github.com/agent-farm/agent-farm/internal/auth"
 	"github.com/agent-farm/agent-farm/internal/controlplane"
 	"github.com/agent-farm/agent-farm/internal/identity"
 	corev1 "k8s.io/api/core/v1"
@@ -346,4 +351,241 @@ func TestDecodeJSONBody_NilBody(t *testing.T) {
 	if err := decodeJSONBody(rec, req, &dst); err == nil {
 		t.Fatal("expected error for nil request body")
 	}
+}
+
+type stubAuthorizer struct {
+	err   error
+	calls []struct {
+		caller controlplane.Caller
+		attrs  internalauth.ResourceAttributes
+	}
+}
+
+func (s *stubAuthorizer) Authorize(_ context.Context, caller controlplane.Caller, attrs internalauth.ResourceAttributes) error {
+	s.calls = append(s.calls, struct {
+		caller controlplane.Caller
+		attrs  internalauth.ResourceAttributes
+	}{caller: caller, attrs: attrs})
+	return s.err
+}
+
+func TestNewHandlerWithAuthorizer(t *testing.T) {
+	alice := controlplane.Caller{
+		Subject:     "okta|alice",
+		Email:       "alice@example.com",
+		Team:        "core",
+		DisplayName: "Alice",
+		Groups:      []string{"devs"},
+	}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		"alice-tok": alice,
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+
+	doPost := func(h http.Handler, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer alice-tok")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("SAR allow lets sandboxes, resume, and mint succeed with exact attributes", func(t *testing.T) {
+		svc := newTestControlPlaneService(t)
+		authz := &stubAuthorizer{}
+		h := NewHandlerWithAuthorizer(svc, auth, authz)
+
+		rec := doPost(h, "/v1/sandboxes", `{"profile":"go-1.27","name":"box-1"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/sandboxes = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		rec = doPost(h, "/v1/sandboxes/resume", `{"namespace":"`+aliceNS+`","kennelName":"box-1"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/sandboxes/resume = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		rec = doPost(h, "/v1/tokens/mint", `{"namespace":"`+aliceNS+`","kennelName":"box-1"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/tokens/mint = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+
+		want := []internalauth.ResourceAttributes{
+			{Namespace: aliceNS, Group: "control-plane.agentfarm.dev", Resource: "kennels", Verb: "create", Name: "box-1"},
+			{Namespace: aliceNS, Group: "control-plane.agentfarm.dev", Resource: "kennels", Verb: "patch", Name: "box-1"},
+			{Namespace: aliceNS, Group: "control-plane.agentfarm.dev", Resource: "kennels", Verb: "get", Name: "box-1"},
+		}
+		if len(authz.calls) != len(want) {
+			t.Fatalf("authz calls = %d, want %d", len(authz.calls), len(want))
+		}
+		for i, w := range want {
+			if authz.calls[i].attrs != w {
+				t.Errorf("call[%d] attrs = %+v, want %+v", i, authz.calls[i].attrs, w)
+			}
+			if authz.calls[i].caller.Subject != alice.Subject {
+				t.Errorf("call[%d] subject = %q, want %q", i, authz.calls[i].caller.Subject, alice.Subject)
+			}
+		}
+	})
+
+	t.Run("SAR deny blocks mutations with 403 and still allows onboard", func(t *testing.T) {
+		suspended := &agentfarmv1alpha1.Kennel{
+			ObjectMeta: metav1.ObjectMeta{Name: "sleeping", Namespace: aliceNS, UID: "uid-sleeping"},
+			Spec: agentfarmv1alpha1.KennelSpec{
+				Profile:       "go-1.27",
+				Owner:         alice.Subject,
+				OperatingMode: agentfarmv1alpha1.OperatingModeSuspended,
+			},
+		}
+		svc := newTestControlPlaneService(t, suspended)
+		authz := &stubAuthorizer{err: fmt.Errorf("%w: sar denied", controlplane.ErrPermissionDenied)}
+		h := NewHandlerWithAuthorizer(svc, auth, authz)
+
+		// Onboard does NOT require SAR.
+		rec := doPost(h, "/v1/users/onboard", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/users/onboard with SAR deny = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		if len(authz.calls) != 0 {
+			t.Fatalf("onboard invoked authorizer %d times, want 0", len(authz.calls))
+		}
+
+		// CreateSandbox blocked before Kennel creation.
+		rec = doPost(h, "/v1/sandboxes", `{"profile":"go-1.27","name":"blocked-box"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST /v1/sandboxes = %d, want 403", rec.Code)
+		}
+		var created agentfarmv1alpha1.Kennel
+		if err := svc.Client.Get(context.Background(), types.NamespacedName{Namespace: aliceNS, Name: "blocked-box"}, &created); err == nil {
+			t.Fatal("Kennel was created despite SAR denial")
+		}
+
+		// ResumeSandbox blocked before Kennel mutation.
+		rec = doPost(h, "/v1/sandboxes/resume", `{"namespace":"`+aliceNS+`","kennelName":"sleeping"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST /v1/sandboxes/resume = %d, want 403", rec.Code)
+		}
+		var afterResume agentfarmv1alpha1.Kennel
+		if err := svc.Client.Get(context.Background(), types.NamespacedName{Namespace: aliceNS, Name: "sleeping"}, &afterResume); err != nil {
+			t.Fatalf("get sleeping kennel: %v", err)
+		}
+		if afterResume.Spec.OperatingMode != agentfarmv1alpha1.OperatingModeSuspended {
+			t.Fatalf("Kennel OperatingMode = %q, want Suspended (mutated despite SAR denial)", afterResume.Spec.OperatingMode)
+		}
+
+		// MintToken blocked with 403.
+		rec = doPost(h, "/v1/tokens/mint", `{"namespace":"`+aliceNS+`","kennelName":"sleeping"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST /v1/tokens/mint = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("SAR internal error returns 500 without leaking details", func(t *testing.T) {
+		svc := newTestControlPlaneService(t)
+		authz := &stubAuthorizer{err: errors.New("secret-backend-failure")}
+		h := NewHandlerWithAuthorizer(svc, auth, authz)
+		rec := doPost(h, "/v1/sandboxes", `{"profile":"go-1.27","name":"box-1"}`)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /v1/sandboxes = %d, want 500", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "secret-backend-failure") {
+			t.Fatalf("500 response leaked SAR error details: %s", rec.Body.String())
+		}
+	})
+}
+
+func TestBuildAuthenticator(t *testing.T) {
+	t.Run("returns nil fail-closed when neither configured", func(t *testing.T) {
+		auth, err := buildAuthenticator(authOptions{})
+		if err != nil {
+			t.Fatalf("buildAuthenticator empty: %v", err)
+		}
+		if auth != nil {
+			t.Fatalf("expected nil authenticator when neither configured, got %T", auth)
+		}
+	})
+
+	t.Run("rejects configuring both okta-issuer and bearer-tokens-file", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "tokens.json")
+		if err := os.WriteFile(p, []byte(`{"tok-1":{"subject":"okta|alice"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildAuthenticator(authOptions{
+			bearerTokensFile: p,
+			oktaIssuer:       "https://issuer.example.com",
+			oktaAudience:     "api://default",
+		}); err == nil {
+			t.Fatal("expected error when both okta-issuer and bearer-tokens-file are set")
+		}
+	})
+
+	t.Run("rejects okta-issuer without okta-audience", func(t *testing.T) {
+		if _, err := buildAuthenticator(authOptions{
+			oktaIssuer: "https://issuer.example.com",
+		}); err == nil {
+			t.Fatal("expected error when okta-issuer set without okta-audience")
+		}
+	})
+
+	t.Run("builds OktaAuthenticator when okta-issuer and okta-audience set", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var srv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   srv.URL,
+				"jwks_uri": srv.URL + "/keys",
+			})
+		})
+		mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "OKP",
+					"crv": "Ed25519",
+					"kid": "k1",
+					"use": "sig",
+					"alg": "EdDSA",
+					"x":   base64.RawURLEncoding.EncodeToString(pub),
+				}},
+			})
+		})
+		srv = httptest.NewTLSServer(mux)
+		defer srv.Close()
+
+		auth, err := buildAuthenticator(authOptions{
+			oktaIssuer:      srv.URL,
+			oktaAudience:    "api://sandbox",
+			oktaClientID:    "cli-1",
+			oktaGroupsClaim: "groups",
+			oktaHTTPClient:  srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("buildAuthenticator okta: %v", err)
+		}
+		if _, ok := auth.(*internalauth.OktaAuthenticator); !ok {
+			t.Fatalf("expected *internalauth.OktaAuthenticator, got %T", auth)
+		}
+
+		hdr, _ := json.Marshal(map[string]any{"alg": "EdDSA", "kid": "k1", "typ": "JWT"})
+		pay, _ := json.Marshal(map[string]any{
+			"iss": srv.URL,
+			"aud": "api://sandbox",
+			"cid": "cli-1",
+			"sub": "okta|alice",
+			"exp": time.Now().Add(5 * time.Minute).Unix(),
+		})
+		input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+		tok := input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(input)))
+		caller, err := auth.Authenticate(context.Background(), tok)
+		if err != nil || caller.Subject != "okta|alice" {
+			t.Fatalf("Authenticate = (%+v, %v), want okta|alice", caller, err)
+		}
+	})
 }

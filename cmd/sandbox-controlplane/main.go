@@ -15,9 +15,12 @@ import (
 	"time"
 
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
+	internalauth "github.com/agent-farm/agent-farm/internal/auth"
 	"github.com/agent-farm/agent-farm/internal/controlplane"
+	"github.com/agent-farm/agent-farm/internal/identity"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -158,6 +161,12 @@ type onboardUserResponse struct {
 // NewHandler wires all control-plane HTTP routes, keeping health and public key discovery
 // unauthenticated while protecting all mutation and token-minting endpoints with RequireAuth.
 func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
+	return NewHandlerWithAuthorizer(svc, auth, nil)
+}
+
+// NewHandlerWithAuthorizer wires all control-plane HTTP routes with RequireAuth and optional
+// SubjectAccessReview authorization on Kennel creation, resume, and token minting.
+func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, authz internalauth.Authorizer) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -228,6 +237,18 @@ func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
 			writeDecodeError(w, err)
 			return
 		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: identity.NamespaceForSubject(caller.Subject),
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "create",
+				Name:      req.Name,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
 		resp, err := svc.CreateSandbox(r.Context(), caller, req)
 		if err != nil {
 			writeServiceError(w, err)
@@ -247,6 +268,18 @@ func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
 			writeDecodeError(w, err)
 			return
 		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: req.Namespace,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "patch",
+				Name:      req.KennelName,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
 		resp, err := svc.ResumeSandbox(r.Context(), caller, req)
 		if err != nil {
 			writeServiceError(w, err)
@@ -265,6 +298,18 @@ func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
 		if err := decodeJSONBody(w, r, &req); err != nil {
 			writeDecodeError(w, err)
 			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: req.Namespace,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "get",
+				Name:      req.KennelName,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
 		}
 		resp, err := svc.MintToken(r.Context(), caller, req)
 		if err != nil {
@@ -364,6 +409,46 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(data)
 }
 
+type authOptions struct {
+	bearerTokensFile string
+	oktaIssuer       string
+	oktaAudience     string
+	oktaClientID     string
+	oktaGroupsClaim  string
+	oktaHTTPClient   *http.Client
+}
+
+func buildAuthenticator(opts authOptions) (Authenticator, error) {
+	hasStatic := strings.TrimSpace(opts.bearerTokensFile) != ""
+	hasOkta := strings.TrimSpace(opts.oktaIssuer) != ""
+
+	if hasStatic && hasOkta {
+		return nil, errors.New("cannot configure both --okta-issuer and --bearer-tokens-file")
+	}
+	if hasStatic {
+		if strings.TrimSpace(opts.oktaAudience) != "" || strings.TrimSpace(opts.oktaClientID) != "" {
+			return nil, errors.New("cannot combine Okta flags with --bearer-tokens-file")
+		}
+		return LoadStaticTokenAuthenticator(opts.bearerTokensFile)
+	}
+	if hasOkta {
+		if strings.TrimSpace(opts.oktaAudience) == "" {
+			return nil, errors.New("--okta-audience is required when --okta-issuer is set")
+		}
+		return internalauth.NewOktaAuthenticator(internalauth.OktaConfig{
+			Issuer:      opts.oktaIssuer,
+			Audience:    opts.oktaAudience,
+			ClientID:    opts.oktaClientID,
+			GroupsClaim: opts.oktaGroupsClaim,
+			HTTPClient:  opts.oktaHTTPClient,
+		})
+	}
+	if strings.TrimSpace(opts.oktaAudience) != "" || strings.TrimSpace(opts.oktaClientID) != "" {
+		return nil, errors.New("--okta-issuer is required when --okta-audience or --okta-client-id is set")
+	}
+	return nil, nil
+}
+
 func buildMinter(signingKeyFile, kid string, allowEphemeral bool, ttl time.Duration) (*controlplane.TokenMinter, error) {
 	if strings.TrimSpace(signingKeyFile) != "" {
 		return controlplane.LoadTokenMinterFromFile(signingKeyFile, ttl)
@@ -391,6 +476,11 @@ func main() {
 	kid := flag.String("kid", "ephemeral-v2", "Key ID used when --allow-ephemeral-key=true and --signing-key-file is empty")
 	allowEphemeral := flag.Bool("allow-ephemeral-key", false, "Allow generating an ephemeral Ed25519 signing key when --signing-key-file is omitted")
 	bearerTokensFile := flag.String("bearer-tokens-file", "", "Optional path to JSON file mapping bearer tokens to Caller identities")
+	oktaIssuer := flag.String("okta-issuer", "", "Okta OIDC issuer URL (https://...) for JWT bearer authentication")
+	oktaAudience := flag.String("okta-audience", "", "Required expected JWT aud claim when --okta-issuer is set")
+	oktaClientID := flag.String("okta-client-id", "", "Optional expected OAuth client ID (cid or azp claim) when --okta-issuer is set")
+	oktaGroupsClaim := flag.String("okta-groups-claim", "groups", "JWT claim name containing caller groups")
+	enableSAR := flag.Bool("enable-sar", false, "Enable Kubernetes SubjectAccessReview checks on /v1/sandboxes, /v1/sandboxes/resume, and /v1/tokens/mint")
 	tokenTTL := flag.Duration("token-ttl", controlplane.DefaultTokenTTL, "Lifetime of minted Scoped-Token v2 tokens")
 	impersonateCaller := flag.Bool("impersonate-caller", false, "Use per-caller Kubernetes impersonation for user-scoped Kennel writes (CreateSandbox, ResumeSandbox)")
 
@@ -407,13 +497,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	var auth Authenticator
-	if strings.TrimSpace(*bearerTokensFile) != "" {
-		auth, err = LoadStaticTokenAuthenticator(*bearerTokensFile)
-		if err != nil {
-			logger.Error(err, "Load bearer tokens file")
-			os.Exit(1)
-		}
+	auth, err := buildAuthenticator(authOptions{
+		bearerTokensFile: *bearerTokensFile,
+		oktaIssuer:       *oktaIssuer,
+		oktaAudience:     *oktaAudience,
+		oktaClientID:     *oktaClientID,
+		oktaGroupsClaim:  *oktaGroupsClaim,
+	})
+	if err != nil {
+		logger.Error(err, "Initialize authenticator")
+		os.Exit(1)
 	}
 
 	cfg, err := ctrl.GetConfig()
@@ -436,6 +529,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	var authz internalauth.Authorizer
+	if *enableSAR {
+		clientset, err := kubernetes.NewForConfig(cfg)
+		if err != nil {
+			logger.Error(err, "Create Kubernetes clientset for SubjectAccessReview")
+			os.Exit(1)
+		}
+		authz, err = internalauth.NewSARAuthorizer(clientset.AuthorizationV1().SubjectAccessReviews())
+		if err != nil {
+			logger.Error(err, "Initialize SubjectAccessReview authorizer")
+			os.Exit(1)
+		}
+	}
+
 	svc := &controlplane.Service{
 		Client: k8sClient,
 		Minter: minter,
@@ -450,7 +557,7 @@ func main() {
 			return client.New(impCfg, client.Options{Scheme: scheme, Mapper: k8sClient.RESTMapper()})
 		}
 	}
-	srv := newServer(*listenAddr, NewHandler(svc, auth))
+	srv := newServer(*listenAddr, NewHandlerWithAuthorizer(svc, auth, authz))
 
 	ctx := ctrl.SetupSignalHandler()
 	errCh := make(chan error, 1)
