@@ -17,7 +17,7 @@ The manager tests install the CRDs from the pinned `sigs.k8s.io/agent-sandbox` m
 
 ## Admission deployment prerequisites
 
-`config/default` deliberately does not install `ValidatingWebhookConfiguration`. To enable admission, run the manager with `--webhook-cert-dir` pointing to a mounted `tls.crt` and `tls.key`, and set `AGENTFARM_ALLOWED_IMAGE_PREFIXES` to a comma-separated list of registry or repository prefixes ending in `/`. The generated manifests in `config/webhook` need to be deployed with a Service that routes to the webhook, a serving certificate valid for that Service, and a matching CA bundle. Verify HTTPS readiness before installing the fail-closed webhook configuration. The API server must map the Okta `sub` claim to the authenticated Kubernetes username; this implementation compares the username and subject exactly.
+`config/default` deliberately does not install `ValidatingWebhookConfiguration`. To enable admission, run the manager with `--webhook-cert-dir` pointing to a mounted `tls.crt` and `tls.key`, set `AGENTFARM_ALLOWED_IMAGE_PREFIXES` to a comma-separated list of registry or repository prefixes ending in `/`, and identify the operator's ServiceAccount username via `AGENTFARM_OPERATOR_USERNAME` or both `POD_NAMESPACE` and `POD_SERVICE_ACCOUNT` (which derive `system:serviceaccount:<namespace>:<service-account>` so the security webhook permits operator finalizer patches). The generated manifests in `config/webhook` need to be deployed with a Service that routes to the webhook, a serving certificate valid for that Service, and a matching CA bundle. Verify HTTPS readiness before installing the fail-closed webhook configuration. The API server must map the Okta `sub` claim to the authenticated Kubernetes username; this implementation compares the username and subject exactly.
 
 `config/webhook-overlay` is a kustomize overlay that excludes the `kube-system` and `agent-sandbox-system` namespaces from the webhook's namespaceSelector. Use it when the webhook must not intercept requests from those system namespaces.
 
@@ -44,7 +44,15 @@ The manager accepts the following flags:
 - `--enable-tenant-rbac` — enable tenant `Role`/`RoleBinding` creation.
 - `--enable-internal-network-policy` — enable the internal allow `NetworkPolicy` for router ingress, DNS, and LLM gateway egress.
 - `--llm-namespace` — namespace where the LLM gateway and its `ConfigMap`s live.
-- `--webhook-cert-dir` — directory containing `tls.crt` and `tls.key` for the admission webhook.
+- `--presets-db-url-file` — path to a Secret-mounted file containing the read-only PostgreSQL connection URL (preferred over `AGENTFARM_DB_URL`).
+- `--presets-db-driver` — `database/sql` driver name for the read-only presets database (defaults to `pgx`, linked via `pgx/v5/stdlib`).
+- `--webhook-cert-dir` — directory containing `tls.crt` and `tls.key` for the admission webhook (requires `AGENTFARM_OPERATOR_USERNAME` or `POD_NAMESPACE` + `POD_SERVICE_ACCOUNT` so operator finalizer patches are allowed).
+
+## Presets database
+
+To resolve preset bundles (`persona`, `skill`, `guardrail`) from PostgreSQL, configure the read-only connection URL using `--presets-db-url-file` (preferred: mount the URL from a Kubernetes `Secret` file rather than a plaintext environment variable) or fall back to the `AGENTFARM_DB_URL` environment variable. The SQL driver defaults to `--presets-db-driver=pgx`.
+
+The operator issues parameterized read-only queries against a bounded connection pool of 10 open connections per replica. Leaving both `--presets-db-url-file` and `AGENTFARM_DB_URL` unset disables PostgreSQL presets resolution cleanly without failing startup.
 
 ## Gateway MCP authorization
 

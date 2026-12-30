@@ -692,6 +692,13 @@ func TestNewPostgresStoreAndClose(t *testing.T) {
 	if got := db.Stats().MaxOpenConnections; got != DefaultMaxOpenConns {
 		t.Errorf("MaxOpenConnections = %d, want %d", got, DefaultMaxOpenConns)
 	}
+	if got := store.Stats().MaxOpenConnections; got != DefaultMaxOpenConns {
+		t.Errorf("store.Stats().MaxOpenConnections = %d, want %d", got, DefaultMaxOpenConns)
+	}
+	var nilStore *PostgresStore
+	if got := nilStore.Stats().MaxOpenConnections; got != 0 {
+		t.Errorf("nilStore.Stats().MaxOpenConnections = %d, want 0", got)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("store.Close() error = %v", err)
 	}

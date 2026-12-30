@@ -10,6 +10,7 @@ import (
 
 	"github.com/agent-farm/agent-farm/internal/operator"
 	"github.com/agent-farm/agent-farm/internal/presets"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -59,18 +60,12 @@ func main() {
 		}
 	}
 
-	dbURL, err := presets.LoadDBURLFromFileOrEnv(*presetsDBURLFile)
+	store, err := openPresetsStore(*presetsDBDriver, *presetsDBURLFile)
 	if err != nil {
-		if !errors.Is(err, presets.ErrDBURLNotConfigured) {
-			logger.Error(err, "Load presets database URL")
-			os.Exit(1)
-		}
-	} else {
-		store, err := presets.OpenReadOnly(*presetsDBDriver, dbURL)
-		if err != nil {
-			logger.Error(err, "Open presets database")
-			os.Exit(1)
-		}
+		logger.Error(err, "Configure presets database")
+		os.Exit(1)
+	}
+	if store != nil {
 		defer func() {
 			if err := store.Close(); err != nil {
 				logger.Error(err, "Close presets database")
@@ -93,4 +88,19 @@ func main() {
 		logger.Error(err, "Run operator")
 		os.Exit(1)
 	}
+}
+
+func openPresetsStore(driverName, urlFile string) (*presets.PostgresStore, error) {
+	dbURL, err := presets.LoadDBURLFromFileOrEnv(urlFile)
+	if err != nil {
+		if errors.Is(err, presets.ErrDBURLNotConfigured) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load presets database URL: %w", err)
+	}
+	store, err := presets.OpenReadOnly(driverName, dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("open presets database: %w", err)
+	}
+	return store, nil
 }

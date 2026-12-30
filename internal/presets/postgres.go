@@ -106,6 +106,14 @@ func (s *PostgresStore) Close() error {
 	return nil
 }
 
+// Stats returns connection pool statistics for the underlying *sql.DB handle.
+func (s *PostgresStore) Stats() sql.DBStats {
+	if s == nil || s.db == nil {
+		return sql.DBStats{}
+	}
+	return s.db.Stats()
+}
+
 // Resolve fetches the requested preset IDs via a parameterized read-only SELECT
 // and renders them into valid Kubernetes ConfigMap data keys in deterministic request order.
 func (s *PostgresStore) Resolve(ctx context.Context, ids []string) (map[string]string, error) {
