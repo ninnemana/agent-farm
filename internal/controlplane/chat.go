@@ -20,10 +20,36 @@ import (
 )
 
 const (
-	maxChatResponseBytes = 16 << 20 // 16 MiB total SSE response cap
-	maxChatSSELineBytes  = 1 << 20  // 1 MiB single SSE line cap
-	defaultChatModel     = "default"
+	maxChatResponseBytes             = 16 << 20 // 16 MiB total SSE response cap
+	maxChatSSELineBytes              = 1 << 20  // 1 MiB single SSE line cap
+	defaultChatModel                 = "default"
+	defaultChatResponseHeaderTimeout = 30 * time.Second
 )
+
+var defaultChatHTTPClient = NewChatHTTPClient()
+
+// NewChatHTTPClient returns an HTTP client tuned for SSE chat streaming:
+// it refuses redirects, sets a 30s ResponseHeaderTimeout on a cloned
+// http.DefaultTransport, and leaves Timeout at 0 so active streams are not aborted.
+func NewChatHTTPClient() *http.Client {
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = defaultChatResponseHeaderTimeout
+		transport = cloned
+	} else {
+		transport = &http.Transport{
+			ResponseHeaderTimeout: defaultChatResponseHeaderTimeout,
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   0,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // ChatTurn represents a single persisted user or assistant message in a sandbox conversation.
 type ChatTurn struct {
@@ -169,7 +195,7 @@ func (h *HTTPChatStreamer) Stream(ctx context.Context, req ChatStreamRequest, on
 
 	httpClient := h.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = defaultChatHTTPClient
 	}
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
@@ -311,4 +337,48 @@ func (s *Service) StreamSandboxChat(
 		}
 	}
 	return nil
+}
+
+// GetSandboxChatHistory returns persisted chat turns for a Kennel owned by caller.
+func (s *Service) GetSandboxChatHistory(ctx context.Context, caller Caller, namespace, kennelName string) ([]ChatTurn, error) {
+	if s == nil || s.Client == nil {
+		return nil, errors.New("controlplane: service client is not initialized")
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return nil, fmt.Errorf("%w: caller subject is required", ErrInvalidArgument)
+	}
+	namespace = strings.TrimSpace(namespace)
+	kennelName = strings.TrimSpace(kennelName)
+	if namespace == "" || kennelName == "" {
+		return nil, fmt.Errorf("%w: namespace and kennelName are required", ErrInvalidArgument)
+	}
+	if namespace != identity.NamespaceForSubject(caller.Subject) {
+		return nil, fmt.Errorf("%w: namespace does not match caller identity", ErrPermissionDenied)
+	}
+
+	var kennel agentfarmv1alpha1.Kennel
+	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: kennelName}, &kennel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, namespace, kennelName)
+		}
+		return nil, fmt.Errorf("controlplane: get kennel: %w", err)
+	}
+	if kennel.Spec.Owner != caller.Subject {
+		return nil, fmt.Errorf("%w: caller does not own kennel", ErrPermissionDenied)
+	}
+	if kennel.UID == "" {
+		return nil, errors.New("controlplane: kennel has empty UID")
+	}
+	if s.ConversationStore == nil {
+		return []ChatTurn{}, nil
+	}
+
+	turns, err := s.ConversationStore.History(ctx, string(kennel.UID))
+	if err != nil {
+		return nil, fmt.Errorf("controlplane: load conversation history: %w", err)
+	}
+	if turns == nil {
+		return []ChatTurn{}, nil
+	}
+	return turns, nil
 }

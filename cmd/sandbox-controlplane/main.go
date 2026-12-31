@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -684,6 +685,46 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 		writeJSON(w, http.StatusOK, resp)
 	}))
 
+	mux.Handle("GET /v1/sandboxes/{name}/chat/history", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		name := r.PathValue("name")
+		if name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
+			return
+		}
+		ns := identity.NamespaceForSubject(caller.Subject)
+		if qns := strings.TrimSpace(r.URL.Query().Get("namespace")); qns != "" && qns != ns {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: ns,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "get",
+				Name:      name,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		turns, err := svc.GetSandboxChatHistory(r.Context(), caller, ns, name)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		if turns == nil {
+			turns = []controlplane.ChatTurn{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turns": turns})
+	}))
+
 	mux.Handle("POST /v1/sandboxes/{name}/chat", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
@@ -701,7 +742,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 			return
 		}
 		ns := identity.NamespaceForSubject(caller.Subject)
-		if strings.TrimSpace(req.Namespace) != "" && req.Namespace != ns {
+		if qns := strings.TrimSpace(req.Namespace); qns != "" && qns != ns {
 			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
 			return
 		}
@@ -1012,6 +1053,92 @@ func buildMinter(signingKeyFile, kid string, allowEphemeral bool, ttl time.Durat
 	return controlplane.GenerateTokenMinter(kid, ttl)
 }
 
+func buildConversationStore(driver, dsnFile string) (controlplane.ConversationStore, func() error, error) {
+	dsnFile = strings.TrimSpace(dsnFile)
+	if dsnFile == "" {
+		return controlplane.NewMemoryConversationStore(), nil, nil
+	}
+	cleanPath := filepath.Clean(dsnFile)
+	raw, err := os.ReadFile(cleanPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read --conversations-dsn-file %q: %w", cleanPath, err)
+	}
+	dsn := strings.TrimSpace(string(raw))
+	if dsn == "" {
+		return nil, nil, fmt.Errorf("--conversations-dsn-file %q is empty", cleanPath)
+	}
+	driver = strings.TrimSpace(driver)
+	if driver == "" {
+		driver = "pgx"
+	}
+	store, err := controlplane.OpenPostgresConversationStore(driver, dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, store.Close, nil
+}
+
+type mcpSecretsOptions struct {
+	backend           string
+	namespace         string
+	endpoint          string
+	tokenFile         string
+	allowInsecureHTTP bool
+	httpClient        *http.Client
+}
+
+func buildSecretsWriter(opts mcpSecretsOptions, k8sClient client.Client) (controlplane.SecretsWriter, error) {
+	backend := strings.ToLower(strings.TrimSpace(opts.backend))
+	namespace := strings.TrimSpace(opts.namespace)
+	endpoint := strings.TrimSpace(opts.endpoint)
+	tokenFile := strings.TrimSpace(opts.tokenFile)
+
+	switch backend {
+	case "":
+		if namespace != "" || endpoint != "" || tokenFile != "" {
+			return nil, errors.New("--mcp-secrets-backend must be set to \"kube\" or \"http\" when other --mcp-secrets-* flags are provided")
+		}
+		return nil, nil
+
+	case "kube":
+		if endpoint != "" || tokenFile != "" {
+			return nil, errors.New("--mcp-secrets-endpoint and --mcp-secrets-token-file are only valid with --mcp-secrets-backend=http")
+		}
+		return controlplane.NewKubeSecretSecretsWriter(k8sClient, namespace)
+
+	case "http":
+		if namespace != "" {
+			return nil, errors.New("--mcp-secrets-namespace is only valid with --mcp-secrets-backend=kube")
+		}
+		if endpoint == "" {
+			return nil, errors.New("--mcp-secrets-endpoint is required when --mcp-secrets-backend=http")
+		}
+		var token string
+		if tokenFile != "" {
+			cleanPath := filepath.Clean(tokenFile)
+			raw, err := os.ReadFile(cleanPath)
+			if err != nil {
+				return nil, fmt.Errorf("read --mcp-secrets-token-file %q: %w", cleanPath, err)
+			}
+			token = strings.TrimSpace(string(raw))
+			if token == "" {
+				return nil, fmt.Errorf("--mcp-secrets-token-file %q is empty", cleanPath)
+			}
+		}
+		w, err := controlplane.NewHTTPSecretsWriter(endpoint, token, opts.allowInsecureHTTP)
+		if err != nil {
+			return nil, err
+		}
+		if opts.httpClient != nil {
+			w.HTTPClient = opts.httpClient
+		}
+		return w, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported --mcp-secrets-backend %q (must be \"kube\" or \"http\")", opts.backend)
+	}
+}
+
 func newServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
@@ -1089,6 +1216,12 @@ func main() {
 	bffRedirectURL := flag.String("bff-redirect-url", "", "OIDC callback URL (e.g. https://agentfarm.example.com/auth/callback) for browser BFF login")
 	bffSessionSecretFile := flag.String("bff-session-secret-file", "", "Path to >=32-byte secret file used to encrypt BFF session cookies")
 	allowInsecureCookies := flag.Bool("allow-insecure-cookies", false, "Allow non-Secure BFF session/CSRF cookies and loopback http:// --bff-redirect-url (non-production local HTTP only)")
+	conversationsDriver := flag.String("conversations-driver", "pgx", "database/sql driver name for Postgres sandbox conversation storage")
+	conversationsDSNFile := flag.String("conversations-dsn-file", "", "Optional path to file containing PostgreSQL DSN for persistent sandbox chat history")
+	mcpSecretsBackend := flag.String("mcp-secrets-backend", "", "Optional MCP credentials backend (\"kube\" or \"http\")")
+	mcpSecretsNamespace := flag.String("mcp-secrets-namespace", "", "Optional central Kubernetes namespace for --mcp-secrets-backend=kube (defaults to caller user namespace)")
+	mcpSecretsEndpoint := flag.String("mcp-secrets-endpoint", "", "Secret-manager HTTP bridge endpoint URL for --mcp-secrets-backend=http")
+	mcpSecretsTokenFile := flag.String("mcp-secrets-token-file", "", "Optional path to file containing Bearer token for --mcp-secrets-backend=http")
 
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
@@ -1212,16 +1345,38 @@ func main() {
 		openUISystemPrompt = string(promptBytes)
 	}
 
+	convStore, closeConversations, err := buildConversationStore(*conversationsDriver, *conversationsDSNFile)
+	if err != nil {
+		logger.Error(err, "Initialize conversation store")
+		os.Exit(1)
+	}
+	if closeConversations != nil {
+		defer func() { _ = closeConversations() }()
+	}
+
+	secretsWriter, err := buildSecretsWriter(mcpSecretsOptions{
+		backend:   *mcpSecretsBackend,
+		namespace: *mcpSecretsNamespace,
+		endpoint:  *mcpSecretsEndpoint,
+		tokenFile: *mcpSecretsTokenFile,
+	}, k8sClient)
+	if err != nil {
+		logger.Error(err, "Initialize MCP secrets writer")
+		os.Exit(1)
+	}
+
 	svc := &controlplane.Service{
 		Client:             k8sClient,
 		Minter:             minter,
 		RouterBaseURL:      strings.TrimSpace(*routerBaseURL),
-		ConversationStore:  controlplane.NewMemoryConversationStore(),
+		ConversationStore:  convStore,
 		OpenUISystemPrompt: openUISystemPrompt,
+		SecretsWriter:      secretsWriter,
 	}
 	if strings.TrimSpace(*gatewayURL) != "" {
 		svc.ChatStreamer = &controlplane.HTTPChatStreamer{
-			Endpoint: strings.TrimSpace(*gatewayURL),
+			Endpoint:   strings.TrimSpace(*gatewayURL),
+			HTTPClient: controlplane.NewChatHTTPClient(),
 		}
 	}
 	if *impersonateCaller {

@@ -37,6 +37,7 @@ const (
 	minSessionSecretBytes = 32
 	csrfTokenBytes        = 32
 	oidcStateBytes        = 32
+	oidcNonceBytes        = 32
 	pkceVerifierBytes     = 32
 	oidcStateTTL          = 5 * time.Minute
 	defaultBFFHTTPTimeout = 10 * time.Second
@@ -71,6 +72,7 @@ type sessionPayload struct {
 type oidcStatePayload struct {
 	State         string `json:"state"`
 	Verifier      string `json:"verifier"`
+	Nonce         string `json:"nonce,omitempty"`
 	ReturnTo      string `json:"returnTo"`
 	ExpiresAtUnix int64  `json:"expiresAtUnix"`
 }
@@ -607,6 +609,11 @@ func (h *BFFHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		writeBFFJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 		return
 	}
+	nonce, err := randomBase64URL(oidcNonceBytes)
+	if err != nil {
+		writeBFFJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		return
+	}
 	verifier, err := randomBase64URL(pkceVerifierBytes)
 	if err != nil {
 		writeBFFJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
@@ -621,6 +628,7 @@ func (h *BFFHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	stateBytes, err := json.Marshal(oidcStatePayload{
 		State:         state,
 		Verifier:      verifier,
+		Nonce:         nonce,
 		ReturnTo:      returnTo,
 		ExpiresAtUnix: expiresAt.Unix(),
 	})
@@ -656,6 +664,7 @@ func (h *BFFHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	q.Set("redirect_uri", h.redirectURL)
 	q.Set("scope", strings.Join(h.scopes, " "))
 	q.Set("state", state)
+	q.Set("nonce", nonce)
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
 	authURL.RawQuery = q.Encode()
@@ -752,7 +761,7 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	caller, ok := h.verifyExchangedTokens(r.Context(), tok)
+	caller, ok := h.verifyExchangedTokens(r.Context(), tok, savedState.Nonce)
 	if !ok {
 		writeBFFJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
@@ -766,7 +775,7 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, sanitizeReturnTo(savedState.ReturnTo), http.StatusFound)
 }
 
-func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenResponse) (Caller, bool) {
+func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenResponse, expectedNonce string) (Caller, bool) {
 	if tok.IDToken != "" {
 		if h.idTokenVerifier == nil {
 			return Caller{}, false
@@ -775,7 +784,16 @@ func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenRes
 		if err != nil || strings.TrimSpace(caller.Subject) == "" {
 			return Caller{}, false
 		}
+		if expectedNonce != "" {
+			gotNonce, ok := extractVerifiedIDTokenNonce(tok.IDToken)
+			if !ok || subtle.ConstantTimeCompare([]byte(gotNonce), []byte(expectedNonce)) != 1 {
+				return Caller{}, false
+			}
+		}
 		return caller, true
+	}
+	if expectedNonce != "" {
+		return Caller{}, false
 	}
 	if tok.AccessToken != "" && h.verifier != nil {
 		caller, err := h.verifier.Authenticate(ctx, tok.AccessToken)
@@ -784,6 +802,24 @@ func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenRes
 		}
 	}
 	return Caller{}, false
+}
+
+func extractVerifiedIDTokenNonce(idToken string) (string, bool) {
+	parts := strings.Split(idToken, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", false
+	}
+	payload, err := strictBase64URL.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	var claims struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Nonce == "" {
+		return "", false
+	}
+	return claims.Nonce, true
 }
 
 // HandleLogout validates CSRF when a session is active, clears session cookies, and returns 200 (POST /auth/logout).
