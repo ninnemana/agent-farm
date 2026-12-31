@@ -14,6 +14,7 @@ import {
   type ProfileSummary,
   type Sandbox,
   type TeamSummary,
+  type UserMeResponse,
 } from "@agent-farm/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -155,6 +156,35 @@ export async function fetchCurrentUserForQuery(
     }
     throw err;
   }
+}
+
+export interface UserMeQueryResult {
+  onboarded: boolean;
+  user: UserMeResponse | null;
+}
+
+export async function fetchUserMeForQuery(
+  client: Pick<ControlPlaneClient, "getMe"> = controlPlaneClient
+): Promise<UserMeQueryResult> {
+  try {
+    const user = await client.getMe();
+    return { onboarded: true, user };
+  } catch (err) {
+    if (err instanceof ControlPlaneApiError && err.status === 404) {
+      return { onboarded: false, user: null };
+    }
+    throw err;
+  }
+}
+
+export function shouldPollUserMe(result: UserMeQueryResult | undefined): boolean {
+  if (!result || !result.onboarded || !result.user) return false;
+  const conditions = result.user.conditions ?? [];
+  const terminating = conditions.find((c) => c.type === "NamespaceTerminating");
+  if (terminating?.status === "True") return false;
+  const ready = conditions.find((c) => c.type === "Ready");
+  if (ready?.reason === "NamespaceTerminating") return false;
+  return ready?.status !== "True";
 }
 
 export async function fetchPresetsForQuery(
@@ -320,6 +350,47 @@ export function useApiKeysQuery(
   };
 }
 
+export function useUserMeQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["user-me"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchUserMeForQuery(controlPlaneClient),
+    refetchIntervalInBackground: false,
+    refetchInterval: (q) => {
+      if (q.state.error instanceof SessionExpiredError) return false;
+      if (
+        q.state.error instanceof ControlPlaneApiError &&
+        q.state.error.status >= 400 &&
+        q.state.error.status < 500
+      ) {
+        return false;
+      }
+      return shouldPollUserMe(q.state.data) ? 3000 : false;
+    },
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    data: enabled ? query.data : undefined,
+    onboarded: enabled ? (query.data?.onboarded ?? false) : false,
+    user: enabled ? (query.data?.user ?? null) : null,
+    isLoading: enabled && query.isLoading,
+    isFetching: enabled && query.isFetching,
+    isError: enabled && query.isError,
+    error: enabled ? query.error : null,
+    refetch: query.refetch,
+  };
+}
+
 export function useCurrentUserQuery(
   enabled: boolean,
   onSessionExpired?: () => void
@@ -470,12 +541,10 @@ export function useAdminUsersQuery(
 
 export function retryAuthQueries(
   queryClient: Pick<ReturnType<typeof useQueryClient>, "invalidateQueries">,
-  clearSessionExpired: () => void,
-  refetchSandboxes: () => Promise<unknown>
+  clearSessionExpired: () => void
 ): void {
   clearSessionExpired();
   void queryClient.invalidateQueries();
-  void refetchSandboxes();
 }
 
 export function useSandboxMutations(onSessionExpired?: () => void) {

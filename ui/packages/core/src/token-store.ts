@@ -10,6 +10,7 @@ export interface MintedToken {
   launchPort: number;
   expiresAtUnix: number;
   scope: "browser-session" | "route-scoped";
+  browserURL?: string;
 }
 
 class InMemoryTokenStore {
