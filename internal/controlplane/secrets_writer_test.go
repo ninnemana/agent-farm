@@ -200,7 +200,7 @@ func TestKubeSecretSecretsWriter_ValidationAndErrorRedaction(t *testing.T) {
 		t.Fatalf("expected distinct secret names for distinct paths, both got %q", n1)
 	}
 
-	// Optimistic lock conflict propagates cleanly without leaking secrets.
+	// Optimistic lock conflict propagates cleanly without leaking secrets or mangling short payload values.
 	conflictCl := newSecretsWriterFakeClient(t, interceptor.Funcs{
 		Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, "sec", errors.New("rv mismatch"))
@@ -209,8 +209,42 @@ func TestKubeSecretSecretsWriter_ValidationAndErrorRedaction(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "mcp-ns", Name: kubeSecretNameForBackendPath("users/abc/mcp")},
 	})
 	conflictWriter, _ := NewKubeSecretSecretsWriter(conflictCl, "mcp-ns")
-	if err := conflictWriter.WriteMCPCredentials(context.Background(), "users/abc/mcp", map[string]string{"K": secretVal}); !apierrors.IsConflict(err) {
-		t.Fatalf("expected conflict error, got %v", err)
+	conflictErr := conflictWriter.WriteMCPCredentials(context.Background(), "users/abc/mcp", map[string]string{
+		"K":      secretVal,
+		"SHORT":  "v",
+		"FLAG":   "1",
+		"PREFIX": "rv",
+	})
+	if !apierrors.IsConflict(conflictErr) {
+		t.Fatalf("expected conflict error to remain typed with short payload values, got %v", conflictErr)
+	}
+	if strings.Contains(conflictErr.Error(), "[REDACTED]") {
+		t.Fatalf("short 1-2 char payload values should not mangle unrelated error text: %v", conflictErr)
+	}
+
+	// Substring ordering: longer secret is fully redacted even when a shorter prefix is also in payload.
+	const (
+		shortPrefix = "ghp_prefix"
+		fullSecret  = "ghp_prefix_SUPER_SECRET_TAIL_9876"
+	)
+	subCl := newSecretsWriterFakeClient(t, interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+			return apierrors.NewInternalError(errors.New("echo full=" + fullSecret + " prefix=" + shortPrefix))
+		},
+	})
+	subWriter, _ := NewKubeSecretSecretsWriter(subCl, "mcp-ns")
+	subErr := subWriter.WriteMCPCredentials(context.Background(), "users/sub/mcp", map[string]string{
+		"A_PREFIX": shortPrefix,
+		"B_FULL":   fullSecret,
+	})
+	if subErr == nil {
+		t.Fatal("expected error from substring test")
+	}
+	if !apierrors.IsInternalError(subErr) {
+		t.Fatalf("expected typed InternalError to be preserved after redaction, got %v", subErr)
+	}
+	if strings.Contains(subErr.Error(), "SUPER_SECRET_TAIL_9876") || strings.Contains(subErr.Error(), shortPrefix) {
+		t.Fatalf("CRITICAL: substring ordering left secret fragment exposed: %v", subErr)
 	}
 }
 
@@ -320,4 +354,36 @@ func TestHTTPSecretsWriter_HappyPathRedirectsTLSAndRedaction(t *testing.T) {
 	if err := writer.WriteMCPCredentials(context.Background(), "../escape", map[string]string{"K": "v"}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for bad path, got %v", err)
 	}
+
+	// Transport error redacts longer BearerToken completely even when a shorter prefix is in payload.
+	const (
+		tokPrefix = "brg_tok"
+		fullTok   = "brg_tok_FULL_BEARER_SECRET_4321"
+	)
+	rtWriter, err := NewHTTPSecretsWriter("https://secrets.example.com/v1/mcp", fullTok, false)
+	if err != nil {
+		t.Fatalf("NewHTTPSecretsWriter rt: %v", err)
+	}
+	rtWriter.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed with auth=" + fullTok + " and short=" + tokPrefix)
+		}),
+	}
+	rtErr := rtWriter.WriteMCPCredentials(context.Background(), "users/abc/mcp", map[string]string{
+		"SHORT":  tokPrefix,
+		"TINY":   "a",
+		"SECRET": "another-secret",
+	})
+	if rtErr == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(rtErr.Error(), "FULL_BEARER_SECRET_4321") || strings.Contains(rtErr.Error(), tokPrefix) {
+		t.Fatalf("CRITICAL: substring ordering left bearer token fragment exposed: %v", rtErr)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

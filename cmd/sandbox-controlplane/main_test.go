@@ -1429,6 +1429,9 @@ func TestStep2HTTPWiring_UsersProfilesDryRunKeysChatAndCredentials(t *testing.T)
 	if histRec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/sandboxes/dev-box/chat/history = %d (%s), want 200", histRec.Code, histRec.Body.String())
 	}
+	if cc := histRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("GET /v1/sandboxes/dev-box/chat/history Cache-Control = %q, want no-store", cc)
+	}
 	var histResp struct {
 		Turns []controlplane.ChatTurn `json:"turns"`
 	}

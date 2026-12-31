@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -74,16 +75,15 @@ func (w *KubeSecretSecretsWriter) WriteMCPCredentials(ctx context.Context, backe
 	}
 
 	data := make(map[string][]byte, len(payload))
-	redactValues := make([]string, 0, len(payload))
+	rawSecrets := make([]string, 0, len(payload))
 	for k, v := range payload {
 		if strings.TrimSpace(k) == "" || len(validation.IsConfigMapKey(k)) > 0 {
 			return fmt.Errorf("%w: invalid credential key %q", ErrInvalidArgument, k)
 		}
 		data[k] = []byte(v)
-		if v != "" {
-			redactValues = append(redactValues, v)
-		}
+		rawSecrets = append(rawSecrets, v)
 	}
+	redactValues := prepareSecretRedactionList(rawSecrets...)
 
 	ns, err := resolveKubeSecretsNamespace(w.Namespace, backendPath)
 	if err != nil {
@@ -200,19 +200,18 @@ func (w *HTTPSecretsWriter) WriteMCPCredentials(ctx context.Context, backendPath
 	}
 
 	payloadCopy := make(map[string]string, len(payload))
-	redactValues := make([]string, 0, len(payload)+1)
+	rawSecrets := make([]string, 0, len(payload)+1)
 	if tok := strings.TrimSpace(w.BearerToken); tok != "" {
-		redactValues = append(redactValues, tok)
+		rawSecrets = append(rawSecrets, tok)
 	}
 	for k, v := range payload {
 		if strings.TrimSpace(k) == "" {
 			return fmt.Errorf("%w: credential key must not be empty", ErrInvalidArgument)
 		}
 		payloadCopy[k] = v
-		if v != "" {
-			redactValues = append(redactValues, v)
-		}
+		rawSecrets = append(rawSecrets, v)
 	}
+	redactValues := prepareSecretRedactionList(rawSecrets...)
 
 	body, err := json.Marshal(httpSecretsWriteRequest{
 		Path: backendPath,
@@ -366,6 +365,30 @@ func kubeSecretNameForBackendPath(backendPath string) string {
 	return prefix + sanitized + "-" + hashSuffix
 }
 
+const minRedactSecretLen = 3
+
+func prepareSecretRedactionList(values ...string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if len(v) < minRedactSecretLen {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
 func sanitizeSecretWriterError(prefix string, err error, secrets []string) error {
 	if err == nil {
 		return nil
@@ -373,6 +396,22 @@ func sanitizeSecretWriterError(prefix string, err error, secrets []string) error
 	raw := err.Error()
 	redacted := redactConversationString(raw, secrets)
 	if redacted != raw {
+		var statusErr *apierrors.StatusError
+		if errors.As(err, &statusErr) && statusErr != nil {
+			cloned := *statusErr
+			cloned.ErrStatus.Message = redactConversationString(cloned.ErrStatus.Message, secrets)
+			if cloned.ErrStatus.Details != nil {
+				detailsCopy := *cloned.ErrStatus.Details
+				if len(detailsCopy.Causes) > 0 {
+					detailsCopy.Causes = append([]metav1.StatusCause(nil), detailsCopy.Causes...)
+					for i := range detailsCopy.Causes {
+						detailsCopy.Causes[i].Message = redactConversationString(detailsCopy.Causes[i].Message, secrets)
+					}
+				}
+				cloned.ErrStatus.Details = &detailsCopy
+			}
+			return fmt.Errorf("%s: %w", prefix, &cloned)
+		}
 		return fmt.Errorf("%s: %s", prefix, redacted)
 	}
 	return fmt.Errorf("%s: %w", prefix, err)

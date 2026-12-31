@@ -768,4 +768,75 @@ func TestBFFHandler_CallbackRejectsMissingMismatchedOrMalformedNonce(t *testing.
 			}
 		})
 	}
+
+	t.Run("access_token-only response fails closed when nonce is required", func(t *testing.T) {
+		var idpSrv *httptest.Server
+		const validAccessToken = "valid-access-token-no-id-token"
+
+		idpMux := http.NewServeMux()
+		idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 idpSrv.URL,
+				"authorization_endpoint": idpSrv.URL + "/oauth2/authorize",
+				"token_endpoint":         idpSrv.URL + "/oauth2/token",
+			})
+		})
+		idpMux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"access_token": validAccessToken,
+				"token_type":   "Bearer",
+			})
+		})
+		idpSrv = httptest.NewServer(idpMux)
+		defer idpSrv.Close()
+
+		sm, err := NewSessionManager(testSessionSecret(41), time.Hour, true)
+		if err != nil {
+			t.Fatalf("NewSessionManager: %v", err)
+		}
+		alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+		verifier := &stubTokenVerifier{tokens: map[string]Caller{validAccessToken: alice}}
+
+		bff, err := NewBFFHandler(BFFConfig{
+			Issuer:            idpSrv.URL,
+			ClientID:          "agentfarm-web",
+			RedirectURL:       "http://127.0.0.1:8080/auth/callback",
+			Sessions:          sm,
+			Verifier:          verifier,
+			IDTokenVerifier:   verifier,
+			HTTPClient:        idpSrv.Client(),
+			AllowInsecureHTTP: true,
+		})
+		if err != nil {
+			t.Fatalf("NewBFFHandler: %v", err)
+		}
+
+		loginRec := httptest.NewRecorder()
+		bff.HandleLogin(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+		if loginRec.Code != http.StatusFound {
+			t.Fatalf("GET /auth/login status = %d, want 302", loginRec.Code)
+		}
+		loc, err := url.Parse(loginRec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse Location: %v", err)
+		}
+		stateCookie := findCookie(loginRec.Result().Cookies(), StateCookieName)
+		if stateCookie == nil {
+			t.Fatalf("missing %s cookie", StateCookieName)
+		}
+
+		cbRec := httptest.NewRecorder()
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-1&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.AddCookie(stateCookie)
+		bff.HandleCallback(cbRec, cbReq)
+
+		if cbRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET /auth/callback (access_token only) status = %d, want 401 (body=%s)", cbRec.Code, cbRec.Body.String())
+		}
+		if sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName); sessCookie != nil {
+			t.Fatalf("expected no session cookie on access_token-only callback, got %+v", sessCookie)
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,10 +363,10 @@ func TestNewChatHTTPClient_AndDefaultNoRedirect(t *testing.T) {
 	}
 
 	// Default client (when HTTPClient == nil) refuses redirects instead of following them.
-	targetHit := false
+	var targetHit atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/target" {
-			targetHit = true
+			targetHit.Store(true)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -381,7 +382,7 @@ func TestNewChatHTTPClient_AndDefaultNoRedirect(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("expected HTTP 302 error when redirect refused, got %v", err)
 	}
-	if targetHit {
+	if targetHit.Load() {
 		t.Fatal("HTTPChatStreamer followed redirect instead of refusing it")
 	}
 }

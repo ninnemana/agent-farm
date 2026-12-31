@@ -792,6 +792,9 @@ func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenRes
 		}
 		return caller, true
 	}
+	if expectedNonce != "" {
+		return Caller{}, false
+	}
 	if tok.AccessToken != "" && h.verifier != nil {
 		caller, err := h.verifier.Authenticate(ctx, tok.AccessToken)
 		if err == nil && strings.TrimSpace(caller.Subject) != "" {

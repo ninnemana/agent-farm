@@ -686,6 +686,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 	}))
 
 	mux.Handle("GET /v1/sandboxes/{name}/chat/history", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
