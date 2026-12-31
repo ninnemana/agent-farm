@@ -9,8 +9,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/openui.test.ts",
-    "build:spec": "npx @openuidev/cli@latest generate src/library.tsx --spec --out dist/openui.spec.json"
+    "test": "npm run build:spec && node --test src/openui.test.ts",
+    "build:spec": "npx -y @openuidev/cli@latest generate src/library.tsx --spec --out dist/openui.spec.json"
   },
   "dependencies": {
     "@openuidev/lang-core": "^1.4.3",
