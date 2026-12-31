@@ -1713,6 +1713,37 @@ func TestBuildBFF_OktaSplitAudience(t *testing.T) {
 		if idRec.Code != http.StatusUnauthorized {
 			t.Fatalf("GET /v1/sandboxes with id_token = %d (%s), want 401", idRec.Code, idRec.Body.String())
 		}
+
+		// 4. GET /auth/me with Bearer access_token succeeds using the API verifier.
+		meATReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meATReq.Header.Set("Authorization", "Bearer "+accessToken)
+		meATRec := httptest.NewRecorder()
+		h.ServeHTTP(meATRec, meATReq)
+		if meATRec.Code != http.StatusOK {
+			t.Fatalf("GET /auth/me with access_token = %d (%s), want 200", meATRec.Code, meATRec.Body.String())
+		}
+		var meATResp struct {
+			Authenticated bool                `json:"authenticated"`
+			Caller        controlplane.Caller `json:"caller"`
+		}
+		if err := json.Unmarshal(meATRec.Body.Bytes(), &meATResp); err != nil {
+			t.Fatalf("decode /auth/me (access_token): %v", err)
+		}
+		if !meATResp.Authenticated ||
+			meATResp.Caller.Subject != "okta|alice" ||
+			meATResp.Caller.Email != "" ||
+			meATResp.Caller.DisplayName != "" {
+			t.Fatalf("unexpected /auth/me (access_token) response: %+v", meATResp)
+		}
+
+		// 5. GET /auth/me with Bearer id_token is rejected with 401 (matches /v1/sandboxes).
+		meIDReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meIDReq.Header.Set("Authorization", "Bearer "+idToken)
+		meIDRec := httptest.NewRecorder()
+		h.ServeHTTP(meIDRec, meIDReq)
+		if meIDRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET /auth/me with id_token = %d (%s), want 401", meIDRec.Code, meIDRec.Body.String())
+		}
 	}
 
 	t.Run("default groups claim fallback", func(t *testing.T) {

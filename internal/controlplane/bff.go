@@ -350,6 +350,7 @@ type BFFConfig struct {
 	Scopes            []string
 	Sessions          *SessionManager
 	Verifier          TokenVerifier
+	IDTokenVerifier   TokenVerifier
 	HTTPClient        *http.Client
 	AllowInsecureHTTP bool
 	Now               func() time.Time
@@ -379,6 +380,7 @@ type BFFHandler struct {
 	scopes                []string
 	sessions              *SessionManager
 	verifier              TokenVerifier
+	idTokenVerifier       TokenVerifier
 	httpClient            *http.Client
 	now                   func() time.Time
 }
@@ -451,6 +453,11 @@ func NewBFFHandler(cfg BFFConfig) (*BFFHandler, error) {
 		return nil, fmt.Errorf("controlplane: bff invalid token_endpoint: %w", err)
 	}
 
+	idTokenVerifier := cfg.IDTokenVerifier
+	if idTokenVerifier == nil {
+		idTokenVerifier = cfg.Verifier
+	}
+
 	return &BFFHandler{
 		issuer:                cfg.Issuer,
 		authorizationEndpoint: doc.AuthorizationEndpoint,
@@ -461,6 +468,7 @@ func NewBFFHandler(cfg BFFConfig) (*BFFHandler, error) {
 		scopes:                scopes,
 		sessions:              cfg.Sessions,
 		verifier:              cfg.Verifier,
+		idTokenVerifier:       idTokenVerifier,
 		httpClient:            httpClient,
 		now:                   nowFn,
 	}, nil
@@ -758,15 +766,14 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenResponse) (Caller, bool) {
-	candidates := make([]string, 0, 2)
-	if tok.IDToken != "" {
-		candidates = append(candidates, tok.IDToken)
+	if tok.IDToken != "" && h.idTokenVerifier != nil {
+		caller, err := h.idTokenVerifier.Authenticate(ctx, tok.IDToken)
+		if err == nil && strings.TrimSpace(caller.Subject) != "" {
+			return caller, true
+		}
 	}
-	if tok.AccessToken != "" {
-		candidates = append(candidates, tok.AccessToken)
-	}
-	for _, raw := range candidates {
-		caller, err := h.verifier.Authenticate(ctx, raw)
+	if tok.AccessToken != "" && h.verifier != nil {
+		caller, err := h.verifier.Authenticate(ctx, tok.AccessToken)
 		if err == nil && strings.TrimSpace(caller.Subject) != "" {
 			return caller, true
 		}
