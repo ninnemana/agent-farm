@@ -234,7 +234,7 @@ func TestHTTPChatStreamer_OpenAISSEAndCancellation(t *testing.T) {
 			``,
 		}
 		for _, line := range events {
-			fmt.Fprintln(w, line)
+			_, _ = fmt.Fprintln(w, line)
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -291,7 +291,7 @@ func TestHTTPChatStreamer_CancellationAndErrorRedaction(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
-		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"first"}}]}`)
+		_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"first"}}]}`)
 		if flusher != nil {
 			flusher.Flush()
 		}

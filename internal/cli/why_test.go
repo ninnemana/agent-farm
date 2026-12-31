@@ -58,7 +58,7 @@ func TestWhyDiagnosesFirstBlockingFalseCondition(t *testing.T) {
 	if credIdx < 0 || gwIdx < 0 || presetIdx < 0 || readyIdx < 0 {
 		t.Fatalf("missing expected conditions in output:\n%s", out)
 	}
-	if !(credIdx < gwIdx && gwIdx < presetIdx) {
+	if credIdx >= gwIdx || gwIdx >= presetIdx {
 		t.Fatalf("conditions not printed in dependency order:\n%s", out)
 	}
 	if !strings.Contains(out, "Root Cause") || !strings.Contains(out, "LLMNamespaceNotFound") || !strings.Contains(out, "namespace llm does not exist") {

@@ -46,7 +46,7 @@ func (s *Service) ListProfiles(ctx context.Context) ([]ProfileSummary, error) {
 	profiles := make([]ProfileSummary, 0, len(list.Items))
 	for i := range list.Items {
 		tmpl := &list.Items[i]
-		podSpec := tmpl.Spec.SandboxBlueprint.PodTemplate.Spec
+		podSpec := tmpl.Spec.PodTemplate.Spec
 		if !validProfileRuntime(podSpec.RuntimeClassName) || len(podSpec.Containers) == 0 {
 			continue
 		}

@@ -430,7 +430,7 @@ func NewBFFHandler(cfg BFFConfig) (*BFFHandler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("controlplane: bff discovery fetch failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -733,7 +733,7 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		writeBFFJSON(w, http.StatusBadGateway, map[string]string{"error": "token exchange failed"})
 		return
 	}
-	defer tokenResp.Body.Close()
+	defer func() { _ = tokenResp.Body.Close() }()
 
 	if tokenResp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(tokenResp.Body, 4096))

@@ -76,15 +76,17 @@ func (k testOIDCKey) toJWK() map[string]any {
 	switch {
 	case k.rsaPriv != nil:
 		m["kty"] = "RSA"
-		m["n"] = base64.RawURLEncoding.EncodeToString(k.rsaPriv.PublicKey.N.Bytes())
-		m["e"] = base64.RawURLEncoding.EncodeToString(big.NewInt(int64(k.rsaPriv.PublicKey.E)).Bytes())
+		m["n"] = base64.RawURLEncoding.EncodeToString(k.rsaPriv.N.Bytes())
+		m["e"] = base64.RawURLEncoding.EncodeToString(big.NewInt(int64(k.rsaPriv.E)).Bytes())
 	case k.ecPriv != nil:
 		m["kty"] = "EC"
 		m["crv"] = "P-256"
-		xBytes := k.ecPriv.PublicKey.X.FillBytes(make([]byte, 32))
-		yBytes := k.ecPriv.PublicKey.Y.FillBytes(make([]byte, 32))
-		m["x"] = base64.RawURLEncoding.EncodeToString(xBytes)
-		m["y"] = base64.RawURLEncoding.EncodeToString(yBytes)
+		uncompressed, err := k.ecPriv.PublicKey.Bytes()
+		if err != nil {
+			panic(err)
+		}
+		m["x"] = base64.RawURLEncoding.EncodeToString(uncompressed[1:33])
+		m["y"] = base64.RawURLEncoding.EncodeToString(uncompressed[33:65])
 	case k.edPriv != nil:
 		m["kty"] = "OKP"
 		m["crv"] = "Ed25519"
@@ -790,8 +792,8 @@ func TestOktaAuthenticator_EdgeCases(t *testing.T) {
 				"keys": []map[string]any{
 					{
 						"kty": "RSA", "kid": "weak-rsa", "use": "sig", "alg": "RS256",
-						"n": base64.RawURLEncoding.EncodeToString(weakRSA.PublicKey.N.Bytes()),
-						"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weakRSA.PublicKey.E)).Bytes()),
+						"n": base64.RawURLEncoding.EncodeToString(weakRSA.N.Bytes()),
+						"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weakRSA.E)).Bytes()),
 					},
 					{
 						"kty": "EC", "crv": "P-256", "kid": "off-curve", "use": "sig", "alg": "ES256",

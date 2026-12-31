@@ -175,7 +175,7 @@ func (h *HTTPChatStreamer) Stream(ctx context.Context, req ChatStreamRequest, on
 	if err != nil {
 		return fmt.Errorf("controlplane: chat request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

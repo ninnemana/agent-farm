@@ -14,6 +14,7 @@ var (
 	GroupVersion = schema.GroupVersion{Group: "control-plane.agentfarm.dev", Version: "v1alpha1"}
 
 	// SchemeBuilder is used to add go types to the GroupVersionKind scheme.
+	//nolint:staticcheck // standard kubebuilder SchemeBuilder pattern used by Register()
 	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
 
 	// AddToScheme adds the types in this group-version to the given scheme.

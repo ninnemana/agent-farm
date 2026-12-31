@@ -276,8 +276,7 @@ func TestSweepStaleRecords_ListsStoredUIDsBeforeLiveKennels(t *testing.T) {
 	}
 
 	var order []string
-	var cl client.Client
-	cl = fake.NewClientBuilder().
+	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {

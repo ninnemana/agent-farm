@@ -30,13 +30,13 @@ type CiliumEgress struct {
 
 func NewCiliumEgress(hosts []string) (*CiliumEgress, error) {
 	if len(hosts) == 0 {
-		return nil, fmt.Errorf("Cilium egress requires at least one allowed hostname")
+		return nil, fmt.Errorf("cilium egress requires at least one allowed hostname")
 	}
 	canonical := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 		if _, err := netip.ParseAddr(name); err == nil {
-			return nil, fmt.Errorf("Cilium egress entry must be a hostname, not an IP address: %q", host)
+			return nil, fmt.Errorf("cilium egress entry must be a hostname, not an IP address: %q", host)
 		}
 		if !strings.Contains(name, ".") || len(validation.IsDNS1123Subdomain(name)) != 0 {
 			return nil, fmt.Errorf("invalid Cilium egress hostname %q: use an exact, fully qualified DNS name", host)
@@ -56,7 +56,7 @@ func (r *UserReconciler) ensureCiliumEgress(ctx context.Context, user *agentfarm
 		policy.Object["spec"] = r.CiliumEgress.spec()
 	})
 	if err == nil && policy.GetDeletionTimestamp() != nil {
-		return fmt.Errorf("Cilium policy is being deleted")
+		return fmt.Errorf("cilium policy is being deleted")
 	}
 	return err
 }

@@ -136,7 +136,7 @@ func (c *ControlPlaneClient) doJSON(ctx context.Context, method, path string, re
 	if err != nil {
 		return errors.New(sanitizeSecret(fmt.Sprintf("request %s %s failed: %v", method, path, err), c.Token))
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	limited := io.LimitReader(resp.Body, maxResponseBodyBytes+1)
 	rawBody, err := io.ReadAll(limited)
