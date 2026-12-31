@@ -1,7 +1,12 @@
 CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.18.0
 ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
 
-.PHONY: build test test-e2e manifests manifests-rbac generate proto lint envtest-assets docker-build deploy
+.PHONY: build test test-e2e manifests manifests-rbac generate proto lint envtest-assets docker-build deploy ui
+
+ui:
+	npm --prefix ui run build
+	rm -rf internal/controlplane/web/dist
+	cp -R ui/apps/web/dist internal/controlplane/web/dist
 
 build:
 	go build ./...

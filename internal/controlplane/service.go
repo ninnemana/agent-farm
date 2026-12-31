@@ -420,3 +420,233 @@ func (s *Service) mintToken(ctx context.Context, caller Caller, req MintTokenReq
 		ExpiresAtUnix: exp.Unix(),
 	}, nil
 }
+
+// ConditionSummary serializes a Kennel status condition for Web/iOS UI consumers.
+type ConditionSummary struct {
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Reason             string `json:"reason"`
+	Message            string `json:"message,omitempty"`
+	LastTransitionTime string `json:"lastTransitionTime,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+}
+
+// SandboxSummary is the control-plane view of a Kennel CR.
+type SandboxSummary struct {
+	Name              string             `json:"name"`
+	Namespace         string             `json:"namespace"`
+	Profile           string             `json:"profile"`
+	Owner             string             `json:"owner"`
+	RepoURL           string             `json:"repoURL,omitempty"`
+	GitRef            string             `json:"gitRef,omitempty"`
+	OperatingMode     string             `json:"operatingMode"`
+	Phase             string             `json:"phase"`
+	APIURL            string             `json:"apiURL,omitempty"`
+	GatewayKeyRef     string             `json:"gatewayKeyRef,omitempty"`
+	ExpiresAt         string             `json:"expiresAt,omitempty"`
+	DeletionTimestamp string             `json:"deletionTimestamp,omitempty"`
+	Generation        int64              `json:"generation"`
+	Conditions        []ConditionSummary `json:"conditions,omitempty"`
+}
+
+// SuspendSandboxRequest patches Kennel.Spec.OperatingMode to Suspended.
+type SuspendSandboxRequest struct {
+	Namespace  string `json:"namespace"`
+	KennelName string `json:"kennelName"`
+}
+
+// DeleteSandboxRequest deletes a Kennel CR owned by the caller.
+type DeleteSandboxRequest struct {
+	Namespace  string `json:"namespace"`
+	KennelName string `json:"kennelName"`
+}
+
+func kennelToSummary(k *agentfarmv1alpha1.Kennel) SandboxSummary {
+	phase := string(k.Status.Phase)
+	if !k.DeletionTimestamp.IsZero() {
+		phase = string(agentfarmv1alpha1.KennelPhaseDeleting)
+	} else if phase == "" {
+		phase = string(agentfarmv1alpha1.KennelPhasePending)
+	}
+	var gwRef string
+	if k.Status.GatewayKeySecretRef != nil {
+		gwRef = k.Status.GatewayKeySecretRef.Name
+	}
+	var expiresAt string
+	if k.Status.ExpiresAt != nil {
+		expiresAt = k.Status.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	var deletedAt string
+	if !k.DeletionTimestamp.IsZero() {
+		deletedAt = k.DeletionTimestamp.UTC().Format(time.RFC3339)
+	}
+	conds := make([]ConditionSummary, 0, len(k.Status.Conditions))
+	for _, c := range k.Status.Conditions {
+		conds = append(conds, ConditionSummary{
+			Type:               c.Type,
+			Status:             string(c.Status),
+			Reason:             c.Reason,
+			Message:            c.Message,
+			LastTransitionTime: c.LastTransitionTime.UTC().Format(time.RFC3339),
+			ObservedGeneration: c.ObservedGeneration,
+		})
+	}
+	return SandboxSummary{
+		Name:              k.Name,
+		Namespace:         k.Namespace,
+		Profile:           k.Spec.Profile,
+		Owner:             k.Spec.Owner,
+		RepoURL:           k.Spec.RepoURL,
+		GitRef:            k.Spec.GitRef,
+		OperatingMode:     string(k.Spec.OperatingMode),
+		Phase:             phase,
+		APIURL:            k.Status.APIURL,
+		GatewayKeyRef:     gwRef,
+		ExpiresAt:         expiresAt,
+		DeletionTimestamp: deletedAt,
+		Generation:        k.Generation,
+		Conditions:        conds,
+	}
+}
+
+// ListSandboxes returns all Kennels in the caller's namespace owned by caller.Subject.
+func (s *Service) ListSandboxes(ctx context.Context, caller Caller) ([]SandboxSummary, error) {
+	if s == nil || s.Client == nil {
+		return nil, errors.New("controlplane: service client is not initialized")
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return nil, fmt.Errorf("%w: caller subject is required", ErrInvalidArgument)
+	}
+	ns := identity.NamespaceForSubject(caller.Subject)
+	var list agentfarmv1alpha1.KennelList
+	if err := s.Client.List(ctx, &list, client.InNamespace(ns)); err != nil {
+		return nil, fmt.Errorf("controlplane: list kennels: %w", err)
+	}
+	out := make([]SandboxSummary, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].Spec.Owner != caller.Subject {
+			continue
+		}
+		out = append(out, kennelToSummary(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// GetSandbox returns a single Kennel in the caller's namespace owned by caller.Subject.
+func (s *Service) GetSandbox(ctx context.Context, caller Caller, name string) (*SandboxSummary, error) {
+	if s == nil || s.Client == nil {
+		return nil, errors.New("controlplane: service client is not initialized")
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return nil, fmt.Errorf("%w: caller subject is required", ErrInvalidArgument)
+	}
+	if name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+		return nil, fmt.Errorf("%w: name must be a valid DNS-1123 label", ErrInvalidArgument)
+	}
+	ns := identity.NamespaceForSubject(caller.Subject)
+	var kennel agentfarmv1alpha1.Kennel
+	if err := s.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &kennel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, ns, name)
+		}
+		return nil, fmt.Errorf("controlplane: get kennel: %w", err)
+	}
+	if kennel.Spec.Owner != caller.Subject {
+		return nil, fmt.Errorf("%w: caller does not own kennel", ErrPermissionDenied)
+	}
+	summary := kennelToSummary(&kennel)
+	return &summary, nil
+}
+
+// SuspendSandbox idempotently patches Kennel.Spec.OperatingMode to Suspended.
+func (s *Service) SuspendSandbox(ctx context.Context, caller Caller, req SuspendSandboxRequest) error {
+	if s == nil || s.Client == nil {
+		return errors.New("controlplane: service client is not initialized")
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return fmt.Errorf("%w: caller subject is required", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.KennelName) == "" {
+		return fmt.Errorf("%w: namespace and kennelName are required", ErrInvalidArgument)
+	}
+	if req.Namespace != identity.NamespaceForSubject(caller.Subject) {
+		return fmt.Errorf("%w: namespace does not match caller identity", ErrPermissionDenied)
+	}
+	writeClient, err := s.clientForKennelWrite(caller)
+	if err != nil {
+		return err
+	}
+	var kennel agentfarmv1alpha1.Kennel
+	if err := writeClient.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: req.KennelName}, &kennel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+		}
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		}
+		return fmt.Errorf("controlplane: get kennel: %w", err)
+	}
+	if kennel.Spec.Owner != caller.Subject {
+		return fmt.Errorf("%w: caller does not own kennel", ErrPermissionDenied)
+	}
+	if !kennel.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: kennel is being deleted", ErrFailedPrecondition)
+	}
+	if kennel.Spec.OperatingMode != agentfarmv1alpha1.OperatingModeSuspended {
+		patch := client.MergeFrom(kennel.DeepCopy())
+		kennel.Spec.OperatingMode = agentfarmv1alpha1.OperatingModeSuspended
+		if err := writeClient.Patch(ctx, &kennel, patch); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+			}
+			if apierrors.IsForbidden(err) {
+				return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+			}
+			return fmt.Errorf("controlplane: patch kennel operating mode: %w", err)
+		}
+	}
+	return nil
+}
+
+// DeleteSandbox deletes a Kennel CR owned by caller.Subject.
+func (s *Service) DeleteSandbox(ctx context.Context, caller Caller, req DeleteSandboxRequest) error {
+	if s == nil || s.Client == nil {
+		return errors.New("controlplane: service client is not initialized")
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return fmt.Errorf("%w: caller subject is required", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.KennelName) == "" {
+		return fmt.Errorf("%w: namespace and kennelName are required", ErrInvalidArgument)
+	}
+	if req.Namespace != identity.NamespaceForSubject(caller.Subject) {
+		return fmt.Errorf("%w: namespace does not match caller identity", ErrPermissionDenied)
+	}
+	writeClient, err := s.clientForKennelWrite(caller)
+	if err != nil {
+		return err
+	}
+	var kennel agentfarmv1alpha1.Kennel
+	if err := writeClient.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: req.KennelName}, &kennel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+		}
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		}
+		return fmt.Errorf("controlplane: get kennel: %w", err)
+	}
+	if kennel.Spec.Owner != caller.Subject {
+		return fmt.Errorf("%w: caller does not own kennel", ErrPermissionDenied)
+	}
+	if err := writeClient.Delete(ctx, &kennel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: kennel %s/%s not found", ErrNotFound, req.Namespace, req.KennelName)
+		}
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		}
+		return fmt.Errorf("controlplane: delete kennel: %w", err)
+	}
+	return nil
+}

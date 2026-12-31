@@ -18,6 +18,7 @@ import (
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	internalauth "github.com/agent-farm/agent-farm/internal/auth"
 	"github.com/agent-farm/agent-farm/internal/controlplane"
+	webui "github.com/agent-farm/agent-farm/internal/controlplane/web"
 	"github.com/agent-farm/agent-farm/internal/identity"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	appsv1 "k8s.io/api/apps/v1"
@@ -346,6 +347,141 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})))
+
+	mux.Handle("GET /v1/sandboxes", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: identity.NamespaceForSubject(caller.Subject),
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "list",
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		items, err := svc.ListSandboxes(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sandboxes": items})
+	})))
+
+	mux.Handle("GET /v1/sandboxes/{name}", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		name := r.PathValue("name")
+		if name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
+			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: identity.NamespaceForSubject(caller.Subject),
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "get",
+				Name:      name,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		item, err := svc.GetSandbox(r.Context(), caller, name)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sandbox": item})
+	})))
+
+	mux.Handle("POST /v1/sandboxes/suspend", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.SuspendSandboxRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.KennelName) == "" {
+			writeServiceError(w, fmt.Errorf("%w: namespace and kennelName are required", controlplane.ErrInvalidArgument))
+			return
+		}
+		if req.Namespace != identity.NamespaceForSubject(caller.Subject) {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: req.Namespace,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "patch",
+				Name:      req.KennelName,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		if err := svc.SuspendSandbox(r.Context(), caller, req); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "suspended"})
+	})))
+
+	mux.Handle("DELETE /v1/sandboxes/{name}", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		name := r.PathValue("name")
+		if name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
+			return
+		}
+		ns := identity.NamespaceForSubject(caller.Subject)
+		if qns := strings.TrimSpace(r.URL.Query().Get("namespace")); qns != "" && qns != ns {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
+		if authz != nil {
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: ns,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      "delete",
+				Name:      name,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		if err := svc.DeleteSandbox(r.Context(), caller, controlplane.DeleteSandboxRequest{
+			Namespace:  ns,
+			KennelName: name,
+		}); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleting"})
+	})))
+
+	// Serve embedded self-hosted Web UI SPA on non-API paths.
+	mux.Handle("GET /", webui.Handler())
 
 	return mux
 }

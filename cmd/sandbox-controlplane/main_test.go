@@ -814,3 +814,86 @@ func TestValidateOrphanSweeperConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxLifecycleAndEmbeddedWebUI(t *testing.T) {
+	aliceNS := identity.NamespaceForSubject("okta|alice")
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		"alice-tok": {Subject: "okta|alice", Email: "alice@example.com", Team: "eng"},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+
+	svc := newTestControlPlaneService(t, &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "payments-api",
+			Namespace: aliceNS,
+			UID:       types.UID("uid-payments"),
+		},
+		Spec: agentfarmv1alpha1.KennelSpec{
+			Profile:       "terminal",
+			Owner:         "okta|alice",
+			OperatingMode: agentfarmv1alpha1.OperatingModeRunning,
+		},
+		Status: agentfarmv1alpha1.KennelStatus{
+			Phase: agentfarmv1alpha1.KennelPhaseReady,
+		},
+	})
+	h := NewHandler(svc, auth)
+
+	// 1. Embedded Web UI serves at / with strict CSP.
+	uiReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	uiRec := httptest.NewRecorder()
+	h.ServeHTTP(uiRec, uiReq)
+	if uiRec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", uiRec.Code)
+	}
+	if !strings.Contains(uiRec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("missing strict CSP on GET /: %q", uiRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 2. GET /v1/sandboxes lists caller's Kennels.
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+	listReq.Header.Set("Authorization", "Bearer alice-tok")
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes = %d (%s), want 200", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Sandboxes []controlplane.SandboxSummary `json:"sandboxes"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	if len(listBody.Sandboxes) != 1 || listBody.Sandboxes[0].Name != "payments-api" {
+		t.Fatalf("unexpected sandboxes list: %+v", listBody.Sandboxes)
+	}
+
+	// 3. GET /v1/sandboxes/{name} returns single sandbox.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes/payments-api", nil)
+	getReq.Header.Set("Authorization", "Bearer alice-tok")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes/payments-api = %d (%s), want 200", getRec.Code, getRec.Body.String())
+	}
+
+	// 4. POST /v1/sandboxes/suspend patches OperatingMode to Suspended.
+	suspReq := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/suspend", bytes.NewBufferString(fmt.Sprintf(`{"namespace":%q,"kennelName":"payments-api"}`, aliceNS)))
+	suspReq.Header.Set("Authorization", "Bearer alice-tok")
+	suspRec := httptest.NewRecorder()
+	h.ServeHTTP(suspRec, suspReq)
+	if suspRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/sandboxes/suspend = %d (%s), want 200", suspRec.Code, suspRec.Body.String())
+	}
+
+	// 5. DELETE /v1/sandboxes/{name} deletes owned Kennel.
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/payments-api", nil)
+	delReq.Header.Set("Authorization", "Bearer alice-tok")
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/sandboxes/payments-api = %d (%s), want 200", delRec.Code, delRec.Body.String())
+	}
+}
