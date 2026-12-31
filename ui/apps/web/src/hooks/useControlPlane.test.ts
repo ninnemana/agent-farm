@@ -8,15 +8,18 @@ import {
   SessionExpiredError,
   type ApiKeySummary,
   type Sandbox,
+  type UserMeResponse,
 } from "@agent-farm/core";
 import {
   fetchApiKeysForQuery,
   fetchProfilesForQuery,
   fetchSandboxesForQuery,
+  fetchUserMeForQuery,
   MAX_QUERY_RETRIES,
   resolveSandboxesMode,
   retryAuthQueries,
   selectVisibleSandboxes,
+  shouldPollUserMe,
   shouldRetryQuery,
 } from "./useControlPlane.ts";
 
@@ -240,7 +243,90 @@ test("fetchProfilesForQuery falls back to DEFAULT_PROFILES on offline errors and
   );
 });
 
-test("retryAuthQueries clears session expiry, invalidates all queries, and refetches sandboxes", () => {
+test("fetchUserMeForQuery handles 200 onboarded, 404 not onboarded, 401 and 500 rethrows", async () => {
+  const sampleUser: UserMeResponse = {
+    name: "u-abc",
+    namespace: "u-abc",
+    subject: "okta|alex",
+    email: "alex@company.com",
+    team: "eng",
+    conditions: [{ type: "Ready", status: "True", reason: "Reconciled" }],
+  };
+
+  const onboarded = await fetchUserMeForQuery({
+    getMe: async () => sampleUser,
+  });
+  assert.deepEqual(onboarded, { onboarded: true, user: sampleUser });
+
+  const notOnboarded = await fetchUserMeForQuery({
+    getMe: async () => {
+      throw new ControlPlaneApiError(404, "user not found");
+    },
+  });
+  assert.deepEqual(notOnboarded, { onboarded: false, user: null });
+
+  await assert.rejects(
+    () =>
+      fetchUserMeForQuery({
+        getMe: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
+
+  await assert.rejects(
+    () =>
+      fetchUserMeForQuery({
+        getMe: async () => {
+          throw new ControlPlaneApiError(500, "Internal Server Error");
+        },
+      }),
+    (err: unknown) => err instanceof ControlPlaneApiError && err.status === 500
+  );
+});
+
+test("shouldPollUserMe polls only while onboarded, not Ready, and not terminating", () => {
+  const baseUser: UserMeResponse = {
+    name: "u-abc",
+    namespace: "u-abc",
+    subject: "okta|alex",
+    email: "alex@company.com",
+  };
+
+  assert.equal(shouldPollUserMe(undefined), false);
+  assert.equal(shouldPollUserMe({ onboarded: false, user: null }), false);
+  assert.equal(shouldPollUserMe({ onboarded: true, user: { ...baseUser, conditions: [] } }), true);
+  assert.equal(
+    shouldPollUserMe({
+      onboarded: true,
+      user: { ...baseUser, conditions: [{ type: "Ready", status: "False", reason: "Pending" }] },
+    }),
+    true
+  );
+  assert.equal(
+    shouldPollUserMe({
+      onboarded: true,
+      user: { ...baseUser, conditions: [{ type: "Ready", status: "True", reason: "Reconciled" }] },
+    }),
+    false
+  );
+  assert.equal(
+    shouldPollUserMe({
+      onboarded: true,
+      user: {
+        ...baseUser,
+        conditions: [
+          { type: "NamespaceTerminating", status: "True", reason: "Deleting" },
+          { type: "Ready", status: "False", reason: "NamespaceTerminating" },
+        ],
+      },
+    }),
+    false
+  );
+});
+
+test("retryAuthQueries clears session expiry and invalidates queries once without duplicate refetch", () => {
   const calls: string[] = [];
   retryAuthQueries(
     {
@@ -250,10 +336,7 @@ test("retryAuthQueries clears session expiry, invalidates all queries, and refet
     },
     () => {
       calls.push("clearSessionExpired");
-    },
-    async () => {
-      calls.push("refetchSandboxes");
     }
   );
-  assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries", "refetchSandboxes"]);
+  assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries"]);
 });

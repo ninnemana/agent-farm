@@ -35,6 +35,7 @@ import {
   retryAuthQueries,
   useSandboxesQuery,
   useSandboxMutations,
+  useUserMeQuery,
 } from "./hooks/useControlPlane.ts";
 import { parseRoute, routeToPath, type AppRoute } from "./router.ts";
 
@@ -85,13 +86,17 @@ export function App() {
   } = useSandboxesQuery(localSandboxes);
   const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
     useSandboxMutations(markSessionExpired);
+  const { user: liveUser } = useUserMeQuery(
+    dataMode === "live" && !sessionExpired,
+    markSessionExpired
+  );
   const setSandboxes = setLocalSandboxes;
 
   const queryClient = useQueryClient();
 
   const handleRetryAuth = useCallback(() => {
-    retryAuthQueries(queryClient, clearSessionExpired, refetch);
-  }, [clearSessionExpired, queryClient, refetch]);
+    retryAuthQueries(queryClient, clearSessionExpired);
+  }, [clearSessionExpired, queryClient]);
 
   const [route, setRoute] = useState<AppRoute>(() =>
     typeof window !== "undefined"
@@ -226,12 +231,14 @@ export function App() {
     );
   }, [route, sandboxes]);
 
+  const activeUserNamespace = dataMode === "live" ? liveUser?.namespace : FULL_USER_NAMESPACE;
   const isForeignTeamLeadView =
     (route.view === "chat" || route.view === "connect") &&
-    Boolean(route.namespace && route.namespace !== FULL_USER_NAMESPACE);
+    Boolean(route.namespace && activeUserNamespace && route.namespace !== activeUserNamespace);
 
   const handleConfirmDelete = async (target: Sandbox) => {
     if (dataMode === "live") {
+      if (deleteMutation.isPending) return;
       try {
         await deleteMutation.mutateAsync({
           namespace: target.namespace,
@@ -399,6 +406,7 @@ export function App() {
         <DeleteSandboxDialog
           sandbox={deletingSandbox}
           dataMode={dataMode}
+          isDeleting={deleteMutation.isPending}
           onSessionExpired={markSessionExpired}
           onCancel={() => setDeletingSandbox(null)}
           onConfirm={(target) => void handleConfirmDelete(target)}
@@ -475,7 +483,9 @@ export function App() {
             onClick={() => navigate({ view: "settings" })}
             className="hidden h-8 cursor-pointer items-center rounded-md border border-border bg-surface-chrome px-2.5 text-xs font-medium text-foreground hover:bg-muted sm:inline-flex"
           >
-            alex@company.com
+            {dataMode === "live"
+              ? liveUser?.email || liveUser?.subject || "Account"
+              : "alex@company.com"}
           </button>
           <button
             type="button"
@@ -696,7 +706,10 @@ export function App() {
               />
             ) : route.view === "connect" && activeWorkspaceSandbox ? (
               <ConnectClientsView
+                key={`${dataMode}:${activeWorkspaceSandbox.namespace}/${activeWorkspaceSandbox.id}`}
                 sandbox={activeWorkspaceSandbox}
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
                 onBack={() => navigate({ view: "sandboxes" })}
                 onNotify={notify}
               />
@@ -708,11 +721,16 @@ export function App() {
               />
             ) : route.view === "onboarding" ? (
               <OnboardingView
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
                 onContinue={() => navigate({ view: "sandboxes" })}
                 onNotify={notify}
               />
             ) : route.view === "settings" ? (
               <SettingsView
+                dataMode={dataMode}
+                user={liveUser}
+                onSessionExpired={markSessionExpired}
                 quotaUsed={sandboxes.length}
                 terminatingCount={terminatingCount}
                 quotaLimit={5}
