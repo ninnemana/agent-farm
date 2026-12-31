@@ -52,7 +52,7 @@ export function ConnectClientsView({
   const [mintError, setMintError] = useState<string | null>(null);
   const [mintedUrl, setMintedUrl] = useState<string | null>(() => {
     const existing = tokenStore.get(sandbox.namespace, sandbox.id);
-    return existing ? buildBrowserBootstrapUrl(ROUTER_BASE, existing) : null;
+    return existing ? formatBootstrapUrlFromResponse(existing.browserURL, existing) : null;
   });
 
   const apiUrl = `${ROUTER_BASE}/sandbox/${sandbox.namespace}/${sandbox.id}/${port}/`;
@@ -75,6 +75,7 @@ export function ConnectClientsView({
           launchPort: port,
           expiresAtUnix: resp.expiresAtUnix,
           scope: "browser-session",
+          browserURL: resp.browserURL,
         };
         tokenStore.set(entry);
         setMintedUrl(formatBootstrapUrlFromResponse(resp.browserURL, entry));

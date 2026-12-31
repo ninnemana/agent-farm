@@ -13,6 +13,7 @@ export type ThemePreference = "system" | "light" | "dark";
 interface SettingsViewProps {
   dataMode?: "live" | "demo";
   user?: UserMeResponse | null;
+  isUserLoading?: boolean;
   onSessionExpired?: () => void;
   quotaUsed: number;
   terminatingCount: number;
@@ -52,6 +53,7 @@ function parseKeyValueLines(
 export function SettingsView({
   dataMode = "demo",
   user = null,
+  isUserLoading = false,
   onSessionExpired,
   quotaUsed,
   terminatingCount,
@@ -76,7 +78,9 @@ export function SettingsView({
   const displayIdentity = isLive
     ? user
       ? `${user.subject}${user.email ? ` · ${user.email}` : ""}`
-      : "Not onboarded yet"
+      : isUserLoading
+        ? "Loading…"
+        : "Not onboarded yet"
     : "okta|alex · alex@company.com";
   const displayTeam = isLive ? (user?.team || "—") : "eng";
   const displayNamespace = isLive ? (user?.namespace ?? "") : FULL_USER_NAMESPACE;
@@ -185,7 +189,11 @@ export function SettingsView({
       } catch (err) {
         if (err instanceof SessionExpiredError) {
           onSessionExpired?.();
-        } else if (err instanceof ControlPlaneApiError && err.status === 412) {
+        } else if (
+          err instanceof ControlPlaneApiError &&
+          err.status === 412 &&
+          err.message.toLowerCase().includes("secrets writer")
+        ) {
           const msg =
             "MCP secret backend is not configured on this control plane (HTTP 412). Contact a platform admin to configure SecretsWriter.";
           setMcpError(msg);

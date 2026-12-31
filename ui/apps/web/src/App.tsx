@@ -86,7 +86,7 @@ export function App() {
   } = useSandboxesQuery(localSandboxes);
   const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
     useSandboxMutations(markSessionExpired);
-  const { user: liveUser } = useUserMeQuery(
+  const { user: liveUser, isLoading: isUserLoading } = useUserMeQuery(
     dataMode === "live" && !sessionExpired,
     markSessionExpired
   );
@@ -730,6 +730,7 @@ export function App() {
               <SettingsView
                 dataMode={dataMode}
                 user={liveUser}
+                isUserLoading={isUserLoading}
                 onSessionExpired={markSessionExpired}
                 quotaUsed={sandboxes.length}
                 terminatingCount={terminatingCount}

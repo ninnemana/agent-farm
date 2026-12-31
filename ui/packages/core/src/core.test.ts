@@ -87,9 +87,12 @@ test("InMemoryTokenStore expires stale tokens and formats browser bootstrap URL"
     launchPort: 7681,
     expiresAtUnix: future,
     scope: "browser-session" as const,
+    browserURL: "https://router.prod.example.com/sandbox/u-9f2c1a7b4e6d8c0a2b4d6f8e0a2c4e6d/test-project/",
   };
   tokenStore.set(entry);
-  assert.equal(tokenStore.get(entry.namespace, entry.sandboxId)?.token, entry.token);
+  const cached = tokenStore.get(entry.namespace, entry.sandboxId);
+  assert.equal(cached?.token, entry.token);
+  assert.equal(cached?.browserURL, entry.browserURL);
   assert.equal(
     buildBrowserBootstrapUrl("https://router.example.com/", entry),
     "https://router.example.com/sandbox/u-9f2c1a7b4e6d8c0a2b4d6f8e0a2c4e6d/test-project/7681/?token=v2.k1.payload.sig"
