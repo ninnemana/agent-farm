@@ -19,11 +19,17 @@ export function ApiKeysView({
   onNotify,
 }: ApiKeysViewProps) {
   const [localKeys, setLocalKeys] = useState<ApiKeySummary[]>(INITIAL_API_KEYS);
-  const { keys: liveKeys, refetch: refetchKeys } = useApiKeysQuery(
-    dataMode === "live",
-    onSessionExpired
-  );
+  const {
+    keys: liveKeys,
+    isLoading: isLoadingKeys,
+    error: liveKeysError,
+    refetch: refetchKeys,
+  } = useApiKeysQuery(dataMode === "live", onSessionExpired);
   const keys = dataMode === "live" ? (liveKeys ?? []) : localKeys;
+  const liveLoadError =
+    dataMode === "live" && liveKeysError && !(liveKeysError instanceof SessionExpiredError)
+      ? liveKeysError
+      : null;
 
   const [newKeyName, setNewKeyName] = useState("");
   const [showCreate, setShowCreate] = useState(false);
@@ -245,14 +251,50 @@ export function ApiKeysView({
         </div>
       ) : null}
 
-      {keys.length === 0 ? (
-        <div className="grid justify-items-center gap-2 rounded-lg border border-dashed border-border-strong p-8 text-center">
-          <KeyRound className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-          <p className="text-sm font-medium text-foreground">No API keys yet</p>
-          <p className="max-w-sm text-xs text-muted-foreground">
-            Create a personal key to connect external OpenAI/Anthropic-compatible clients to your sandboxes.
-          </p>
+      {liveLoadError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-failed-border bg-status-failed-bg p-3.5 text-xs text-status-failed"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              Failed to load API keys:{" "}
+              {liveLoadError instanceof Error
+                ? liveLoadError.message
+                : "Control plane request failed."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refetchKeys()}
+            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+          >
+            Retry
+          </button>
         </div>
+      ) : null}
+
+      {isLoadingKeys ? (
+        <div
+          role="status"
+          aria-busy="true"
+          className="grid gap-2 rounded-lg border border-border p-6"
+        >
+          <span className="sr-only">Loading API keys</span>
+          <div className="h-4 w-40 rounded bg-muted" aria-hidden="true" />
+          <div className="h-10 w-full rounded bg-muted" aria-hidden="true" />
+        </div>
+      ) : keys.length === 0 ? (
+        liveLoadError ? null : (
+          <div className="grid justify-items-center gap-2 rounded-lg border border-dashed border-border-strong p-8 text-center">
+            <KeyRound className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+            <p className="text-sm font-medium text-foreground">No API keys yet</p>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              Create a personal key to connect external OpenAI/Anthropic-compatible clients to your sandboxes.
+            </p>
+          </div>
+        )
       ) : (
         <div className="overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left">

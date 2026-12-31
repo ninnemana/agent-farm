@@ -1,7 +1,7 @@
 import {
+  ControlPlaneApiError,
   ControlPlaneClient,
   DEFAULT_PROFILES,
-  INITIAL_API_KEYS,
   INITIAL_SANDBOXES,
   isOfflineFallbackError,
   normalizeKennelPhase,
@@ -15,14 +15,108 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 export const controlPlaneClient = new ControlPlaneClient();
 
+export const MAX_QUERY_RETRIES = 2;
+
+/**
+ * Bounded retry policy for TanStack Query v5:
+ * - Never retries 401 SessionExpiredError
+ * - Never retries offline/dev-server fallback errors
+ * - Never retries 4xx ControlPlaneApiError responses (client/authz/not-found errors)
+ * - Bounds retries for transient 5xx/unexpected errors to `maxRetries` (default 2)
+ */
+export function shouldRetryQuery(
+  failureCount: number,
+  err: unknown,
+  maxRetries: number = MAX_QUERY_RETRIES
+): boolean {
+  if (failureCount >= maxRetries) return false;
+  if (err instanceof SessionExpiredError) return false;
+  if (isOfflineFallbackError(err)) return false;
+  if (err instanceof ControlPlaneApiError && err.status >= 400 && err.status < 500) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveSandboxesMode(state: {
+  sessionExpired: boolean;
+  dataMode?: "live" | "demo";
+  isError: boolean;
+  error: unknown;
+  failureReason: unknown;
+}): "live" | "demo" {
+  if (
+    state.sessionExpired ||
+    state.isError ||
+    state.error instanceof SessionExpiredError ||
+    state.error instanceof ControlPlaneApiError ||
+    state.failureReason instanceof SessionExpiredError ||
+    state.failureReason instanceof ControlPlaneApiError
+  ) {
+    return "live";
+  }
+  return state.dataMode ?? "demo";
+}
+
+export function selectVisibleSandboxes(params: {
+  mode: "live" | "demo";
+  data?: { mode: "live" | "demo"; items: Sandbox[] };
+  localOverrides: Sandbox[];
+}): Sandbox[] {
+  if (params.mode === "live" && params.data?.mode === "live") {
+    return params.data.items;
+  }
+  if (params.mode === "live") {
+    return [];
+  }
+  return params.localOverrides;
+}
+
+export async function fetchSandboxesForQuery(
+  client: Pick<ControlPlaneClient, "listSandboxes"> = controlPlaneClient
+): Promise<{ mode: "live" | "demo"; items: Sandbox[] }> {
+  try {
+    const res = await client.listSandboxes();
+    return { mode: "live", items: res.sandboxes };
+  } catch (err) {
+    if (err instanceof SessionExpiredError) {
+      throw err;
+    }
+    if (isOfflineFallbackError(err)) {
+      return { mode: "demo", items: INITIAL_SANDBOXES };
+    }
+    throw err;
+  }
+}
+
+export async function fetchProfilesForQuery(
+  client: Pick<ControlPlaneClient, "listProfiles"> = controlPlaneClient
+): Promise<ProfileSummary[]> {
+  try {
+    const res = await client.listProfiles();
+    const profiles = res.profiles ?? [];
+    return profiles.length > 0 ? profiles : DEFAULT_PROFILES;
+  } catch (err) {
+    if (err instanceof SessionExpiredError) throw err;
+    if (isOfflineFallbackError(err)) return DEFAULT_PROFILES;
+    throw err;
+  }
+}
+
+export async function fetchApiKeysForQuery(
+  client: Pick<ControlPlaneClient, "listApiKeys"> = controlPlaneClient
+): Promise<ApiKeySummary[]> {
+  const res = await client.listApiKeys();
+  return res.keys ?? [];
+}
+
 /**
  * Queries live /v1/sandboxes from sandbox-controlplane when available,
  * falling back cleanly to standalone demo fixtures ONLY on network/unreachable
  * errors (or non-JSON dev-server responses).
  *
- * 401 SessionExpiredError is NEVER swallowed into demo mode: it exposes
- * sessionExpired=true so App.tsx displays the persistent Session Expired banner
- * without clearing unsaved form state.
+ * 401 SessionExpiredError and live non-offline API errors (e.g., 403/500) are
+ * NEVER swallowed into demo mode: they stay in live mode and surface errors cleanly.
  *
  * Adaptive polling per MASTER.md §6:
  *  - 3s when any sandbox is Pending/Provisioning/Deleting
@@ -34,24 +128,18 @@ export function useSandboxesQuery(localOverrides: Sandbox[]) {
 
   const query = useQuery({
     queryKey: ["sandboxes"],
-    retry: (_count, err) => !(err instanceof SessionExpiredError) && !isOfflineFallbackError(err),
-    queryFn: async (): Promise<{ mode: "live" | "demo"; items: Sandbox[] }> => {
-      try {
-        const res = await controlPlaneClient.listSandboxes();
-        return { mode: "live", items: res.sandboxes };
-      } catch (err) {
-        if (err instanceof SessionExpiredError) {
-          throw err;
-        }
-        if (isOfflineFallbackError(err)) {
-          return { mode: "demo", items: INITIAL_SANDBOXES };
-        }
-        throw err;
-      }
-    },
+    retry: shouldRetryQuery,
+    queryFn: () => fetchSandboxesForQuery(controlPlaneClient),
     refetchIntervalInBackground: false,
     refetchInterval: (q) => {
       if (q.state.error instanceof SessionExpiredError) return false;
+      if (
+        q.state.error instanceof ControlPlaneApiError &&
+        q.state.error.status >= 400 &&
+        q.state.error.status < 500
+      ) {
+        return false;
+      }
       const items = q.state.data?.items ?? [];
       if (q.state.data?.mode !== "live") return false;
       const hasInFlight = items.some((s) => {
@@ -73,17 +161,27 @@ export function useSandboxesQuery(localOverrides: Sandbox[]) {
   const markSessionExpired = useCallback(() => setSessionExpired(true), []);
   const clearSessionExpired = useCallback(() => setSessionExpired(false), []);
 
-  // Stay in live mode if a session expires rather than masking it as demo fixtures.
-  const mode: "live" | "demo" =
-    sessionExpired || query.error instanceof SessionExpiredError
-      ? "live"
-      : (query.data?.mode ?? "demo");
+  // Stay in live mode on session expiry or live non-offline API errors rather than
+  // masquerading as demo fixtures.
+  const mode = resolveSandboxesMode({
+    sessionExpired,
+    dataMode: query.data?.mode,
+    isError: query.isError,
+    error: query.error,
+    failureReason: query.failureReason,
+  });
 
-  const sandboxes = useMemo(() => {
-    if (mode === "live" && query.data?.items) return query.data.items;
-    if (mode === "live") return [];
-    return localOverrides;
-  }, [mode, query.data, localOverrides]);
+  const sandboxes = useMemo(
+    () =>
+      selectVisibleSandboxes({
+        mode,
+        data: query.data,
+        localOverrides,
+      }),
+    [mode, query.data, localOverrides]
+  );
+
+  const isStaleError = query.isError && !(query.error instanceof SessionExpiredError);
 
   return {
     sandboxes,
@@ -92,7 +190,8 @@ export function useSandboxesQuery(localOverrides: Sandbox[]) {
     markSessionExpired,
     clearSessionExpired,
     isLoading: query.isLoading,
-    isStaleError: query.isError && !(query.error instanceof SessionExpiredError),
+    isStaleError,
+    error: isStaleError ? query.error : null,
     refetch: query.refetch,
   };
 }
@@ -104,18 +203,8 @@ export function useProfilesQuery(
   const query = useQuery({
     queryKey: ["profiles"],
     enabled,
-    retry: (_count, err) => !(err instanceof SessionExpiredError) && !isOfflineFallbackError(err),
-    queryFn: async (): Promise<ProfileSummary[]> => {
-      try {
-        const res = await controlPlaneClient.listProfiles();
-        const profiles = res.profiles ?? [];
-        return profiles.length > 0 ? profiles : DEFAULT_PROFILES;
-      } catch (err) {
-        if (err instanceof SessionExpiredError) throw err;
-        if (isOfflineFallbackError(err)) return DEFAULT_PROFILES;
-        throw err;
-      }
-    },
+    retry: shouldRetryQuery,
+    queryFn: () => fetchProfilesForQuery(controlPlaneClient),
   });
 
   useEffect(() => {
@@ -138,17 +227,8 @@ export function useApiKeysQuery(
   const query = useQuery({
     queryKey: ["api-keys"],
     enabled,
-    retry: (_count, err) => !(err instanceof SessionExpiredError) && !isOfflineFallbackError(err),
-    queryFn: async (): Promise<ApiKeySummary[]> => {
-      try {
-        const res = await controlPlaneClient.listApiKeys();
-        return res.keys ?? [];
-      } catch (err) {
-        if (err instanceof SessionExpiredError) throw err;
-        if (isOfflineFallbackError(err)) return INITIAL_API_KEYS;
-        throw err;
-      }
-    },
+    retry: shouldRetryQuery,
+    queryFn: () => fetchApiKeysForQuery(controlPlaneClient),
   });
 
   useEffect(() => {
@@ -160,6 +240,7 @@ export function useApiKeysQuery(
   return {
     keys: query.data,
     isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
     error: query.error,
     refetch: query.refetch,
   };

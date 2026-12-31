@@ -74,6 +74,8 @@ export function App() {
     markSessionExpired,
     clearSessionExpired,
     isLoading,
+    isStaleError,
+    error: sandboxesError,
     refetch,
   } = useSandboxesQuery(localSandboxes);
   const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
@@ -507,6 +509,29 @@ export function App() {
             </a>
           </div>
         </div>
+      ) : isStaleError ? (
+        <div
+          role="alert"
+          aria-live="polite"
+          className="sticky top-12 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-status-failed-border bg-status-failed-bg px-4 py-2.5 text-xs text-status-failed"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              Unable to load live sandboxes:{" "}
+              {sandboxesError instanceof Error
+                ? sandboxesError.message
+                : "Control plane request failed."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+          >
+            Retry
+          </button>
+        </div>
       ) : null}
 
       <div className="flex flex-1 flex-col md:flex-row">
@@ -788,21 +813,41 @@ export function App() {
                   {/* Mobile / Tablet Labeled Card List (< 860px / lg:hidden) */}
                   <div className="grid gap-3 lg:hidden">
                     {filteredSandboxes.length === 0 ? (
-                      <div className="rounded-md border border-dashed border-border-strong p-6 text-center">
-                        <p className="text-xs font-medium text-foreground">
-                          No sandboxes match your filter
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPhaseFilter("all");
-                            setQuery("");
-                          }}
-                          className="mt-2 inline-flex min-h-11 cursor-pointer items-center rounded-md border border-input bg-card px-3 text-xs font-medium"
-                        >
-                          Clear Filters
-                        </button>
-                      </div>
+                      isStaleError && sandboxes.length === 0 ? (
+                        <div className="rounded-md border border-status-failed-border bg-status-failed-bg p-6 text-center text-status-failed">
+                          <p className="text-xs font-medium">
+                            Unable to load live sandboxes
+                          </p>
+                          <p className="mt-1 text-xs">
+                            {sandboxesError instanceof Error
+                              ? sandboxesError.message
+                              : "Control plane request failed."}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void refetch()}
+                            className="mt-3 inline-flex min-h-11 cursor-pointer items-center rounded-md border border-input bg-card px-3 text-xs font-medium text-foreground hover:bg-muted"
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="rounded-md border border-dashed border-border-strong p-6 text-center">
+                          <p className="text-xs font-medium text-foreground">
+                            No sandboxes match your filter
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPhaseFilter("all");
+                              setQuery("");
+                            }}
+                            className="mt-2 inline-flex min-h-11 cursor-pointer items-center rounded-md border border-input bg-card px-3 text-xs font-medium"
+                          >
+                            Clear Filters
+                          </button>
+                        </div>
+                      )
                     ) : (
                       filteredSandboxes.map((s) => {
                         const vp = normalizeKennelPhase(s.rawPhase, s.deletionTimestamp);
@@ -937,19 +982,41 @@ export function App() {
                         ) : filteredSandboxes.length === 0 ? (
                           <tr>
                             <td colSpan={6} className="p-6 text-center">
-                              <p className="text-xs font-medium text-foreground">
-                                No sandboxes match your filter
-                              </p>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPhaseFilter("all");
-                                  setQuery("");
-                                }}
-                                className="mt-2 inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                              >
-                                Clear Filters
-                              </button>
+                              {isStaleError && sandboxes.length === 0 ? (
+                                <>
+                                  <p className="text-xs font-medium text-status-failed">
+                                    Unable to load live sandboxes
+                                  </p>
+                                  <p className="mt-1 text-xs text-muted-foreground">
+                                    {sandboxesError instanceof Error
+                                      ? sandboxesError.message
+                                      : "Control plane request failed."}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => void refetch()}
+                                    className="mt-2 inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+                                  >
+                                    Retry
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <p className="text-xs font-medium text-foreground">
+                                    No sandboxes match your filter
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPhaseFilter("all");
+                                      setQuery("");
+                                    }}
+                                    className="mt-2 inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+                                  >
+                                    Clear Filters
+                                  </button>
+                                </>
+                              )}
                             </td>
                           </tr>
                         ) : (
