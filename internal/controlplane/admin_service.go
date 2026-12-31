@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
@@ -222,10 +223,18 @@ func (s *Service) UpdateTeam(ctx context.Context, caller Caller, name string, re
 	var target *corev1.ConfigMap
 	for i := range list.Items {
 		cm := &list.Items[i]
-		cmTeamName := strings.TrimSpace(cm.Data["name"])
-		if cm.Name == name || cm.Name == "team-"+name || cmTeamName == name {
+		if configMapToTeamSummary(cm).Name == name {
 			target = cm
 			break
+		}
+	}
+	if target == nil {
+		for i := range list.Items {
+			cm := &list.Items[i]
+			if cm.Name == name {
+				target = cm
+				break
+			}
 		}
 	}
 	if target == nil {
@@ -243,6 +252,11 @@ func (s *Service) UpdateTeam(ctx context.Context, caller Caller, name string, re
 		return nil, fmt.Errorf("controlplane: encode team lead groups: %w", err)
 	}
 
+	canonicalName := configMapToTeamSummary(target).Name
+	if canonicalName == "" {
+		canonicalName = name
+	}
+
 	patch := client.MergeFrom(target.DeepCopy())
 	if target.Data == nil {
 		target.Data = make(map[string]string)
@@ -250,7 +264,7 @@ func (s *Service) UpdateTeam(ctx context.Context, caller Caller, name string, re
 	if target.Annotations == nil {
 		target.Annotations = make(map[string]string)
 	}
-	target.Data["name"] = name
+	target.Data["name"] = canonicalName
 	target.Data["members"] = string(membersJSON)
 	target.Data["leadGroups"] = string(leadGroupsJSON)
 	target.Data["budgetNotes"] = budgetNotes
@@ -294,16 +308,16 @@ func (s *Service) ListUsers(ctx context.Context, caller Caller) ([]AdminUserSumm
 
 		var terminatingSince time.Time
 		if !u.DeletionTimestamp.IsZero() {
-			terminatingSince = u.DeletionTimestamp.Time.UTC()
+			terminatingSince = u.DeletionTimestamp.UTC()
 		} else if hasNS && !ns.DeletionTimestamp.IsZero() {
-			terminatingSince = ns.DeletionTimestamp.Time.UTC()
+			terminatingSince = ns.DeletionTimestamp.UTC()
 		}
 		isTerminating := !terminatingSince.IsZero()
 		for _, c := range u.Status.Conditions {
 			if c.Type == "NamespaceTerminating" && c.Status == "True" {
 				isTerminating = true
 				if terminatingSince.IsZero() && !c.LastTransitionTime.IsZero() {
-					terminatingSince = c.LastTransitionTime.Time.UTC()
+					terminatingSince = c.LastTransitionTime.UTC()
 				}
 			}
 		}
@@ -544,13 +558,30 @@ func (s *Service) ForceDeleteUser(ctx context.Context, caller Caller, namespace 
 		LastTimestamp:  metav1.NewTime(now),
 		Count:          1,
 	}
-	// Record audit event best-effort so force-delete still completes if system namespace is absent in tests.
-	_ = s.Client.Create(ctx, auditEvent)
+	var auditEventRef string
+	if err := s.Client.Create(ctx, auditEvent); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			auditEventRef = fmt.Sprintf("%s/%s", AdminSystemNamespace, eventName)
+		} else if apierrors.IsNotFound(err) {
+			ctrllog.FromContext(ctx).Error(err, "failed to record force-delete audit event; system namespace not found",
+				"namespace", AdminSystemNamespace,
+				"targetUser", user.Name,
+			)
+		} else {
+			ctrllog.FromContext(ctx).Error(err, "failed to record force-delete audit event",
+				"namespace", AdminSystemNamespace,
+				"targetUser", user.Name,
+			)
+			return nil, fmt.Errorf("controlplane: record force-delete audit event: %w", err)
+		}
+	} else {
+		auditEventRef = fmt.Sprintf("%s/%s", AdminSystemNamespace, eventName)
+	}
 
 	return &ForceDeleteUserResponse{
 		Status:            "force-deleting",
 		Namespace:         nsName,
 		OrphanedResources: orphaned,
-		AuditEventRef:     fmt.Sprintf("%s/%s", AdminSystemNamespace, eventName),
+		AuditEventRef:     auditEventRef,
 	}, nil
 }

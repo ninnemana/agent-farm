@@ -153,6 +153,41 @@ func TestPresetService_CRUDAndAccessControl(t *testing.T) {
 	if _, err := svc.GetPreset(ctx, alice, personal.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetPreset after delete err = %v, want ErrNotFound", err)
 	}
+
+	// Non-owner teammate (bob) cannot downgrade teamPreset from team -> personal.
+	if _, err := svc.UpdatePreset(ctx, bob, teamPreset.ID, UpdatePresetRequest{
+		Kind:    PresetKindGuardrail,
+		Name:    "Hijacked Personal",
+		Scope:   PresetScopePersonal,
+		Content: "mine now",
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("non-owner team->personal downgrade err = %v, want ErrPermissionDenied", err)
+	}
+
+	// Former owner (alice) who left the platform team can no longer read/modify/delete platform's teamPreset.
+	aliceLeftTeam := Caller{Subject: alice.Subject, Email: alice.Email, Team: "other-team"}
+	if _, err := svc.GetPreset(ctx, aliceLeftTeam, teamPreset.ID); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("former owner left team GetPreset err = %v, want ErrPermissionDenied", err)
+	}
+	if _, err := svc.UpdatePreset(ctx, aliceLeftTeam, teamPreset.ID, UpdatePresetRequest{
+		Kind:    PresetKindGuardrail,
+		Name:    "Stale Owner Edit",
+		Scope:   PresetScopeTeam,
+		Content: "should fail",
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("former owner left team UpdatePreset err = %v, want ErrPermissionDenied", err)
+	}
+
+	// Original owner still on team (alice) MAY downgrade teamPreset from team -> personal.
+	downgraded, err := svc.UpdatePreset(ctx, alice, teamPreset.ID, UpdatePresetRequest{
+		Kind:    PresetKindGuardrail,
+		Name:    "Moved Personal",
+		Scope:   PresetScopePersonal,
+		Content: "owner personal copy",
+	})
+	if err != nil || downgraded.Scope != PresetScopePersonal || downgraded.Team != "" {
+		t.Fatalf("owner team->personal downgrade = %+v, err = %v", downgraded, err)
+	}
 }
 
 // --- Minimal stdlib database/sql/driver stub for testing PostgresPresetStore with zero external deps ---

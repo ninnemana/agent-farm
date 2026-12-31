@@ -176,3 +176,46 @@ func TestHealthService_ActivitySummaryAndRequestLookup(t *testing.T) {
 		t.Fatalf("expected empty URL for javascript: template, got %q", got)
 	}
 }
+
+func TestRedactSensitiveMessage_QuotedJSONAndCookies(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		forbidden []string
+	}{
+		{
+			name:      "double-quoted password",
+			input:     `login failed password="supersecret" user=alice`,
+			forbidden: []string{"supersecret"},
+		},
+		{
+			name:      "single-quoted client_secret",
+			input:     `oauth exchange client_secret='abc-top-secret' failed`,
+			forbidden: []string{"abc-top-secret"},
+		},
+		{
+			name:      "json secret and token",
+			input:     `{"secret":"json-secret-val","token":"secret123","ok":true}`,
+			forbidden: []string{"json-secret-val", "secret123"},
+		},
+		{
+			name:      "session cookie",
+			input:     `Cookie: agentfarm_session=eyJhbGciOiJkaXIifQ.abc; agentfarm_csrf=csrf123`,
+			forbidden: []string{"eyJhbGciOiJkaXIifQ.abc"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactSensitiveMessage(tc.input)
+			if !strings.Contains(got, redactedPlaceholder) {
+				t.Fatalf("expected %q in redacted output, got %q", redactedPlaceholder, got)
+			}
+			for _, f := range tc.forbidden {
+				if strings.Contains(got, f) {
+					t.Fatalf("redacted output leaked %q: %q", f, got)
+				}
+			}
+		})
+	}
+}

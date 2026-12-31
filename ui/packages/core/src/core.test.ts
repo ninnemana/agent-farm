@@ -433,6 +433,7 @@ test("ControlPlaneClient v1.5 Presets, Health, and Admin methods propagate CSRF 
   await withMockEnv(
     async (calls) => {
       await client.getCurrentUser();
+      await client.getAuthMe();
       await client.listPresets({ kind: "skill", scope: "team" });
       await client.getPreset("00000000-0000-4000-8000-000000000001");
       await client.createPreset({
@@ -461,24 +462,25 @@ test("ControlPlaneClient v1.5 Presets, Health, and Admin methods propagate CSRF 
       await client.forceDeleteAdminUser("u-abc", true);
 
       assert.equal(calls[0].url, "/v1/users/me");
-      assert.equal(calls[1].url, "/v1/presets?kind=skill&scope=team");
-      assert.equal(calls[2].url, "/v1/presets/00000000-0000-4000-8000-000000000001");
-      assert.equal(calls[3].url, "/v1/presets");
-      assert.equal((calls[3].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], csrf);
-      assert.equal(calls[4].url, "/v1/presets/preset-1");
-      assert.equal(calls[4].init?.method, "PUT");
+      assert.equal(calls[1].url, "/auth/me");
+      assert.equal(calls[2].url, "/v1/presets?kind=skill&scope=team");
+      assert.equal(calls[3].url, "/v1/presets/00000000-0000-4000-8000-000000000001");
+      assert.equal(calls[4].url, "/v1/presets");
       assert.equal((calls[4].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], csrf);
       assert.equal(calls[5].url, "/v1/presets/preset-1");
-      assert.equal(calls[5].init?.method, "DELETE");
-      assert.equal(calls[6].url, "/v1/health/activity");
-      assert.equal(calls[7].url, "/v1/health/requests/req_abc%3A1");
-      assert.equal(calls[8].url, "/v1/admin/teams");
-      assert.equal(calls[9].url, "/v1/admin/teams/platform");
-      assert.equal(calls[9].init?.method, "PUT");
-      assert.equal(calls[10].url, "/v1/admin/users");
-      assert.equal(calls[11].url, "/v1/admin/users/u-abc?dryRun=true");
-      assert.equal(calls[12].url, "/v1/admin/users/u-abc/force-delete");
-      assert.equal((calls[12].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], csrf);
+      assert.equal(calls[5].init?.method, "PUT");
+      assert.equal((calls[5].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], csrf);
+      assert.equal(calls[6].url, "/v1/presets/preset-1");
+      assert.equal(calls[6].init?.method, "DELETE");
+      assert.equal(calls[7].url, "/v1/health/activity");
+      assert.equal(calls[8].url, "/v1/health/requests/req_abc%3A1");
+      assert.equal(calls[9].url, "/v1/admin/teams");
+      assert.equal(calls[10].url, "/v1/admin/teams/platform");
+      assert.equal(calls[10].init?.method, "PUT");
+      assert.equal(calls[11].url, "/v1/admin/users");
+      assert.equal(calls[12].url, "/v1/admin/users/u-abc?dryRun=true");
+      assert.equal(calls[13].url, "/v1/admin/users/u-abc/force-delete");
+      assert.equal((calls[13].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], csrf);
     },
     () =>
       new Response(JSON.stringify({ ok: true }), {

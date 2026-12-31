@@ -116,15 +116,39 @@ export async function fetchApiKeysForQuery(
 }
 
 export async function fetchCurrentUserForQuery(
-  client: Pick<ControlPlaneClient, "getCurrentUser"> = controlPlaneClient
+  client: Pick<ControlPlaneClient, "getCurrentUser" | "getAuthMe"> = controlPlaneClient
 ): Promise<CurrentUserResponse | null> {
   try {
     return await client.getCurrentUser();
   } catch (err) {
     if (err instanceof SessionExpiredError) throw err;
-    // User not yet onboarded (404) is non-fatal; fail closed for admin.
+    // User not yet onboarded (404): fall back to /auth/me so authenticated platform admins
+    // without a User CR still resolve isAdmin cleanly.
     if (err instanceof ControlPlaneApiError && err.status === 404) {
-      return null;
+      try {
+        const me = await client.getAuthMe();
+        if (!me?.authenticated || !me.caller?.subject) {
+          return null;
+        }
+        return {
+          name: "",
+          namespace: "",
+          subject: me.caller.subject,
+          email: me.caller.email ?? "",
+          team: me.caller.team,
+          displayName: me.caller.displayName,
+          isAdmin: Boolean(me.isAdmin),
+        };
+      } catch (meErr) {
+        if (meErr instanceof SessionExpiredError) throw meErr;
+        if (
+          (meErr instanceof ControlPlaneApiError && meErr.status === 404) ||
+          isOfflineFallbackError(meErr)
+        ) {
+          return null;
+        }
+        throw meErr;
+      }
     }
     if (isOfflineFallbackError(err)) {
       return null;

@@ -95,10 +95,11 @@ export function App() {
   } = useSandboxesQuery(localSandboxes);
   const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
     useSandboxMutations(markSessionExpired);
-  const { user: currentUser, isAdmin: liveIsAdmin } = useCurrentUserQuery(
-    dataMode === "live" && !sessionExpired,
-    markSessionExpired
-  );
+  const {
+    user: currentUser,
+    isAdmin: liveIsAdmin,
+    isLoading: isCurrentUserLoading,
+  } = useCurrentUserQuery(dataMode === "live" && !sessionExpired, markSessionExpired);
   const showAdminSidebarItem = dataMode !== "live" || liveIsAdmin;
   const setSandboxes = setLocalSandboxes;
 
@@ -783,6 +784,7 @@ export function App() {
               <AdminTeamsView
                 dataMode={dataMode}
                 isAdmin={liveIsAdmin}
+                isAdminLoading={isCurrentUserLoading}
                 onSessionExpired={markSessionExpired}
                 onOpenSandbox={(namespace, sandboxId) =>
                   navigate({ view: "chat", namespace, sandboxId })

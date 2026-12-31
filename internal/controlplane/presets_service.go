@@ -443,26 +443,20 @@ func (s *Service) canReadPreset(caller Caller, preset PresetDetail) bool {
 	if preset.BuiltIn || preset.Scope == PresetScopeBuiltin {
 		return true
 	}
-	if preset.Owner != "" && preset.Owner == caller.Subject {
-		return true
-	}
 	if preset.Scope == PresetScopeTeam {
 		return callerMatchesTeam(caller, preset.Team) || s.IsAdmin(caller)
 	}
-	return false
+	return preset.Owner != "" && preset.Owner == caller.Subject
 }
 
 func (s *Service) canWritePreset(caller Caller, preset PresetDetail) bool {
 	if preset.BuiltIn || preset.Scope == PresetScopeBuiltin {
 		return false
 	}
-	if preset.Owner != "" && preset.Owner == caller.Subject {
-		return true
-	}
 	if preset.Scope == PresetScopeTeam {
 		return callerMatchesTeam(caller, preset.Team) || s.IsAdmin(caller)
 	}
-	return false
+	return preset.Owner != "" && preset.Owner == caller.Subject
 }
 
 func validatePresetFields(kind, name, description, scope, content string) (string, string, string, string, string, error) {
@@ -651,6 +645,13 @@ func (s *Service) UpdatePreset(ctx context.Context, caller Caller, id string, re
 	kind, name, desc, scope, content, err := validatePresetFields(req.Kind, req.Name, req.Description, req.Scope, req.Content)
 	if err != nil {
 		return nil, err
+	}
+
+	if existing.Scope == PresetScopeTeam && scope == PresetScopePersonal {
+		isOwner := existing.Owner != "" && existing.Owner == caller.Subject
+		if !isOwner && !s.IsAdmin(caller) {
+			return nil, fmt.Errorf("%w: only the preset owner or a platform admin may downgrade a team preset to personal", ErrPermissionDenied)
+		}
 	}
 
 	var team string

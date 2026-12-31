@@ -1114,6 +1114,7 @@ type bffOptions struct {
 	allowInsecureCookies bool
 	allowInsecureHTTP    bool
 	httpClient           *http.Client
+	isAdmin              func(controlplane.Caller) bool
 }
 
 func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager, *controlplane.BFFHandler, error) {
@@ -1190,6 +1191,7 @@ func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager
 		HTTPClient:                    opts.httpClient,
 		AllowInsecureHTTP:             opts.allowInsecureHTTP,
 		AllowInsecureLoopbackRedirect: opts.allowInsecureCookies,
+		IsAdmin:                       opts.isAdmin,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1396,20 +1398,6 @@ func main() {
 		)
 	}
 
-	sessions, bffHandler, err := buildBFF(bffOptions{
-		oktaIssuer:           *oktaIssuer,
-		oktaGroupsClaim:      *oktaGroupsClaim,
-		clientID:             *bffClientID,
-		clientSecretFile:     *bffClientSecretFile,
-		redirectURL:          *bffRedirectURL,
-		sessionSecretFile:    *bffSessionSecretFile,
-		allowInsecureCookies: *allowInsecureCookies,
-	}, auth)
-	if err != nil {
-		logger.Error(err, "Initialize BFF session/OIDC handler")
-		os.Exit(1)
-	}
-
 	var openUISystemPrompt string
 	if strings.TrimSpace(*openUIPromptFile) != "" {
 		promptBytes, err := os.ReadFile(*openUIPromptFile)
@@ -1429,6 +1417,21 @@ func main() {
 		PresetStore:          controlplane.NewMemoryPresetStore(openUISystemPrompt),
 		AdminGroups:          parseCommaList(*adminGroups),
 		OTelTraceURLTemplate: strings.TrimSpace(*otelTraceURLTemplate),
+	}
+
+	sessions, bffHandler, err := buildBFF(bffOptions{
+		oktaIssuer:           *oktaIssuer,
+		oktaGroupsClaim:      *oktaGroupsClaim,
+		clientID:             *bffClientID,
+		clientSecretFile:     *bffClientSecretFile,
+		redirectURL:          *bffRedirectURL,
+		sessionSecretFile:    *bffSessionSecretFile,
+		allowInsecureCookies: *allowInsecureCookies,
+		isAdmin:              svc.IsAdmin,
+	}, auth)
+	if err != nil {
+		logger.Error(err, "Initialize BFF session/OIDC handler")
+		os.Exit(1)
 	}
 	if strings.TrimSpace(*gatewayURL) != "" {
 		svc.ChatStreamer = &controlplane.HTTPChatStreamer{

@@ -31,13 +31,42 @@ const (
 var (
 	requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
-	secretRedactionPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]+`),
-		regexp.MustCompile(`\baf_k_[A-Za-z0-9_-]+\b`),
-		regexp.MustCompile(`\bagw_sk_[A-Za-z0-9_-]+\b`),
-		regexp.MustCompile(`\bv2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`),
-		regexp.MustCompile(`(?i)(postgres(?:ql)?://[^/\s:@]+):[^@\s]+@`),
-		regexp.MustCompile(`(?i)\b(password|passwd|secret|client_secret|api_key|apikey|token|dsn)\s*([=:])\s*[^\s,;"]+`),
+	secretRedactionPatterns = []struct {
+		re          *regexp.Regexp
+		replacement string
+	}{
+		{
+			re:          regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]+`),
+			replacement: "Bearer " + redactedPlaceholder,
+		},
+		{
+			re:          regexp.MustCompile(`\baf_k_[A-Za-z0-9_-]+\b`),
+			replacement: redactedPlaceholder,
+		},
+		{
+			re:          regexp.MustCompile(`\bagw_sk_[A-Za-z0-9_-]+\b`),
+			replacement: redactedPlaceholder,
+		},
+		{
+			re:          regexp.MustCompile(`\bv2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`),
+			replacement: redactedPlaceholder,
+		},
+		{
+			re:          regexp.MustCompile(`(?i)(postgres(?:ql)?://[^/\s:@]+):[^@\s]+@`),
+			replacement: "${1}:" + redactedPlaceholder + "@",
+		},
+		{
+			re:          regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|secret|client_secret|api_key|apikey|token|dsn|agentfarm_session)\b["']?\s*[=:]\s*)"(?:\\.|[^"\\])*"`),
+			replacement: `${1}"` + redactedPlaceholder + `"`,
+		},
+		{
+			re:          regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|secret|client_secret|api_key|apikey|token|dsn|agentfarm_session)\b["']?\s*[=:]\s*)'(?:\\.|[^'\\])*'`),
+			replacement: `${1}'` + redactedPlaceholder + `'`,
+		},
+		{
+			re:          regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|secret|client_secret|api_key|apikey|token|dsn|agentfarm_session)\b["']?\s*[=:]\s*)[^\s,;"'}\]]+`),
+			replacement: "${1}" + redactedPlaceholder,
+		},
 	}
 
 	trackedDependencies = []string{
@@ -89,20 +118,11 @@ type RequestLookupResponse struct {
 }
 
 // RedactSensitiveMessage strips bearer tokens, API/gateway keys, Scoped-Token v2, DSN passwords,
-// and secret key-value pairs before surfacing operational messages to API or UI consumers.
+// session cookies, and quoted/JSON/unquoted secret key-value pairs before surfacing messages.
 func RedactSensitiveMessage(msg string) string {
 	out := msg
-	for i, re := range secretRedactionPatterns {
-		switch i {
-		case 0:
-			out = re.ReplaceAllString(out, "Bearer "+redactedPlaceholder)
-		case 4:
-			out = re.ReplaceAllString(out, "${1}:"+redactedPlaceholder+"@")
-		case 5:
-			out = re.ReplaceAllString(out, "${1}${2}"+redactedPlaceholder)
-		default:
-			out = re.ReplaceAllString(out, redactedPlaceholder)
-		}
+	for _, rule := range secretRedactionPatterns {
+		out = rule.re.ReplaceAllString(out, rule.replacement)
 	}
 	return out
 }
@@ -135,13 +155,13 @@ func kennelRequestID(k *agentfarmv1alpha1.Kennel) string {
 func eventTimestamp(ev *corev1.Event) time.Time {
 	switch {
 	case !ev.LastTimestamp.IsZero():
-		return ev.LastTimestamp.Time.UTC()
+		return ev.LastTimestamp.UTC()
 	case !ev.EventTime.IsZero():
-		return ev.EventTime.Time.UTC()
+		return ev.EventTime.UTC()
 	case !ev.FirstTimestamp.IsZero():
-		return ev.FirstTimestamp.Time.UTC()
+		return ev.FirstTimestamp.UTC()
 	case !ev.CreationTimestamp.IsZero():
-		return ev.CreationTimestamp.Time.UTC()
+		return ev.CreationTimestamp.UTC()
 	default:
 		return time.Time{}
 	}

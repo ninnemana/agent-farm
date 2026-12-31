@@ -9,8 +9,14 @@ import (
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	"github.com/agent-farm/agent-farm/internal/identity"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestAdminService_FailClosedRBAC(t *testing.T) {
@@ -217,5 +223,114 @@ func TestAdminService_TeamsAndUsersLifecycle(t *testing.T) {
 	meResp, err := svc.GetUser(ctx, admin)
 	if err != nil || !meResp.IsAdmin {
 		t.Fatalf("GetUser admin = %+v, err = %v", meResp, err)
+	}
+}
+
+func TestAdminService_UpdateTeamPreservesCanonicalDataName(t *testing.T) {
+	ctx := context.Background()
+	admin := Caller{Subject: "okta|admin", Email: "admin@example.com", Groups: []string{"platform-admins"}}
+
+	teamCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "team-platform",
+			Namespace: AdminSystemNamespace,
+			Labels:    map[string]string{TeamResourceLabelKey: TeamResourceLabelValue},
+		},
+		Data: map[string]string{
+			"name":        "platform",
+			"members":     `["alice@example.com"]`,
+			"leadGroups":  `["team-leads:platform"]`,
+			"budgetNotes": "initial",
+		},
+	}
+
+	svc, cl, _ := newTestService(t, teamCM)
+	svc.AdminGroups = []string{"platform-admins"}
+
+	// Updating by ConfigMap name ("team-platform") must preserve canonical Data["name"] ("platform").
+	updated, err := svc.UpdateTeam(ctx, admin, "team-platform", UpdateTeamRequest{
+		Members:     []string{"alice@example.com", "bob@example.com"},
+		LeadGroups:  []string{"team-leads:platform"},
+		BudgetNotes: "updated",
+	})
+	if err != nil {
+		t.Fatalf("UpdateTeam(team-platform): %v", err)
+	}
+	if updated.Name != "platform" {
+		t.Fatalf("updated.Name = %q, want platform", updated.Name)
+	}
+
+	var stored corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: AdminSystemNamespace, Name: "team-platform"}, &stored); err != nil {
+		t.Fatalf("get stored ConfigMap: %v", err)
+	}
+	if stored.Data["name"] != "platform" {
+		t.Fatalf("stored.Data[\"name\"] = %q, want platform (must not overwrite to team-platform)", stored.Data["name"])
+	}
+}
+
+func TestAdminService_ForceDeleteAuditEventErrorHandling(t *testing.T) {
+	ctx := context.Background()
+	admin := Caller{Subject: "okta|admin", Email: "admin@example.com", Groups: []string{"platform-admins"}}
+	userNS := identity.NamespaceForSubject("okta|carol")
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme corev1: %v", err)
+	}
+	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme v1alpha1: %v", err)
+	}
+
+	// Case 1: Event Create returns NotFound -> force-delete succeeds with empty AuditEventRef (never fabricates).
+	user1 := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: userNS},
+		Spec:       agentfarmv1alpha1.UserSpec{Subject: "okta|carol", Email: "carol@example.com"},
+		Status:     agentfarmv1alpha1.UserStatus{Namespace: userNS},
+	}
+	clNotFound := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(user1).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Event); ok {
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, AdminSystemNamespace)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	svcNotFound := &Service{Client: clNotFound, AdminGroups: []string{"platform-admins"}}
+	resp, err := svcNotFound.ForceDeleteUser(ctx, admin, userNS, true)
+	if err != nil {
+		t.Fatalf("ForceDeleteUser with NotFound audit ns err = %v, want nil", err)
+	}
+	if resp.AuditEventRef != "" {
+		t.Fatalf("AuditEventRef = %q, want empty when audit event was not persisted", resp.AuditEventRef)
+	}
+
+	// Case 2: Event Create returns Forbidden / unexpected error -> ForceDeleteUser returns an error.
+	user2 := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: userNS},
+		Spec:       agentfarmv1alpha1.UserSpec{Subject: "okta|carol", Email: "carol@example.com"},
+		Status:     agentfarmv1alpha1.UserStatus{Namespace: userNS},
+	}
+	clForbidden := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(user2).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Event); ok {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, obj.GetName(), errors.New("denied"))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	svcForbidden := &Service{Client: clForbidden, AdminGroups: []string{"platform-admins"}}
+	if _, err := svcForbidden.ForceDeleteUser(ctx, admin, userNS, true); err == nil {
+		t.Fatal("ForceDeleteUser with Forbidden audit event create = nil, want error")
 	}
 }

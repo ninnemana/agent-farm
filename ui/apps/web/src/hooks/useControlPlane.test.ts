@@ -263,7 +263,7 @@ test("retryAuthQueries clears session expiry, invalidates all queries, and refet
   assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries", "refetchSandboxes"]);
 });
 
-test("fetchCurrentUserForQuery rethrows 401 and fails closed on 404/offline", async () => {
+test("fetchCurrentUserForQuery rethrows 401, falls back to /auth/me on 404 for un-onboarded admins, and fails closed otherwise", async () => {
   const adminUser = await fetchCurrentUserForQuery({
     getCurrentUser: async () => ({
       name: "u-admin",
@@ -272,11 +272,32 @@ test("fetchCurrentUserForQuery rethrows 401 and fails closed on 404/offline", as
       email: "admin@example.com",
       isAdmin: true,
     }),
+    getAuthMe: async () => {
+      throw new Error("should not call getAuthMe when /v1/users/me succeeds");
+    },
   });
   assert.equal(adminUser?.isAdmin, true);
 
+  // Un-onboarded platform admin (404 on /v1/users/me) resolves isAdmin=true from /auth/me.
+  const unonboardedAdmin = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => {
+      throw new ControlPlaneApiError(404, "user not found");
+    },
+    getAuthMe: async () => ({
+      authenticated: true,
+      caller: { subject: "okta|admin", email: "admin@example.com" },
+      isAdmin: true,
+    }),
+  });
+  assert.equal(unonboardedAdmin?.isAdmin, true);
+  assert.equal(unonboardedAdmin?.email, "admin@example.com");
+
+  // Un-onboarded user when /auth/me is unavailable (404) fails closed to null.
   const notOnboarded = await fetchCurrentUserForQuery({
     getCurrentUser: async () => {
+      throw new ControlPlaneApiError(404, "not found");
+    },
+    getAuthMe: async () => {
       throw new ControlPlaneApiError(404, "not found");
     },
   });
@@ -286,6 +307,20 @@ test("fetchCurrentUserForQuery rethrows 401 and fails closed on 404/offline", as
     () =>
       fetchCurrentUserForQuery({
         getCurrentUser: async () => {
+          throw new SessionExpiredError();
+        },
+        getAuthMe: async () => ({ authenticated: false, caller: { subject: "" } }),
+      }),
+    SessionExpiredError
+  );
+
+  await assert.rejects(
+    () =>
+      fetchCurrentUserForQuery({
+        getCurrentUser: async () => {
+          throw new ControlPlaneApiError(404, "not found");
+        },
+        getAuthMe: async () => {
           throw new SessionExpiredError();
         },
       }),

@@ -270,6 +270,18 @@ export interface CurrentUserResponse {
   isAdmin: boolean;
 }
 
+export interface AuthMeResponse {
+  authenticated: boolean;
+  caller: {
+    subject: string;
+    email?: string;
+    team?: string;
+    displayName?: string;
+    groups?: string[];
+  };
+  isAdmin?: boolean;
+}
+
 function isBackendSandboxSummary(value: BackendSandboxSummary | Sandbox): value is BackendSandboxSummary {
   return !("id" in value) && "name" in value;
 }
@@ -597,6 +609,10 @@ export class ControlPlaneClient {
 
   getCurrentUser(): Promise<CurrentUserResponse> {
     return this.request("/v1/users/me", { method: "GET" });
+  }
+
+  getAuthMe(): Promise<AuthMeResponse> {
+    return this.request("/auth/me", { method: "GET" });
   }
 
   listPresets(filters?: {

@@ -30,6 +30,7 @@ import {
 interface AdminTeamsViewProps {
   dataMode?: "live" | "demo";
   isAdmin: boolean;
+  isAdminLoading?: boolean;
   onSessionExpired?: () => void;
   onOpenSandbox?: (namespace: string, sandboxId: string) => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
@@ -55,6 +56,7 @@ function isUserTerminating(user: AdminUserSummary): boolean {
 export function AdminTeamsView({
   dataMode = "demo",
   isAdmin,
+  isAdminLoading = false,
   onSessionExpired,
   onOpenSandbox,
   onNotify,
@@ -156,6 +158,23 @@ export function AdminTeamsView({
       cancelled = true;
     };
   }, [deletingUser, dataMode, onSessionExpired]);
+
+  // Avoid flashing Access Denied before current-user admin check settles on direct loads.
+  if (dataMode === "live" && isAdminLoading) {
+    return (
+      <section
+        aria-label="Checking administrator permissions"
+        role="status"
+        aria-busy="true"
+        className="flex flex-1 flex-col gap-4 bg-card p-6"
+      >
+        <span className="sr-only">Checking administrator permissions</span>
+        <div className="h-6 w-56 rounded bg-muted" aria-hidden="true" />
+        <div className="h-24 w-full rounded bg-muted" aria-hidden="true" />
+        <div className="h-24 w-full rounded bg-muted" aria-hidden="true" />
+      </section>
+    );
+  }
 
   // Strict Admin-Only Guard in live mode (fail closed)
   if (dataMode === "live" && !isAdmin) {

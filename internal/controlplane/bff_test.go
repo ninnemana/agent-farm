@@ -558,7 +558,76 @@ func TestBFFHandler_CallbackFailsClosedOnInvalidIDToken(t *testing.T) {
 		t.Fatalf("GET /auth/callback status = %d, want 401 (body=%s)", cbRec.Code, cbRec.Body.String())
 	}
 	if sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName); sessCookie != nil {
-		t.Fatalf("expected no %s cookie when id_token verification fails, got %+v", SessionCookieName, sessCookie)
+		t.Fatalf("expected no session cookie on invalid id_token callback")
+	}
+}
+
+func TestBFFHandler_HandleMeReportsIsAdmin(t *testing.T) {
+	var idpSrv *httptest.Server
+	idpMux := http.NewServeMux()
+	idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":                 idpSrv.URL,
+			"authorization_endpoint": idpSrv.URL + "/oauth2/authorize",
+			"token_endpoint":         idpSrv.URL + "/oauth2/token",
+		})
+	})
+	idpSrv = httptest.NewServer(idpMux)
+	defer idpSrv.Close()
+
+	sm, err := NewSessionManager(testSessionSecret(29), time.Hour, true)
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	adminCaller := Caller{Subject: "okta|admin", Email: "admin@example.com", Groups: []string{"platform-admins"}}
+	userCaller := Caller{Subject: "okta|alice", Email: "alice@example.com", Groups: []string{"developers"}}
+
+	svc := &Service{AdminGroups: []string{"platform-admins"}}
+	bff, err := NewBFFHandler(BFFConfig{
+		Issuer:            idpSrv.URL,
+		ClientID:          "agentfarm-web",
+		RedirectURL:       "http://127.0.0.1:8080/auth/callback",
+		Sessions:          sm,
+		Verifier:          &stubTokenVerifier{tokens: map[string]Caller{"admin-tok": adminCaller, "user-tok": userCaller}},
+		HTTPClient:        idpSrv.Client(),
+		AllowInsecureHTTP: true,
+		IsAdmin:           svc.IsAdmin,
+	})
+	if err != nil {
+		t.Fatalf("NewBFFHandler: %v", err)
+	}
+
+	// Bearer admin -> isAdmin: true.
+	adminRec := httptest.NewRecorder()
+	adminReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	adminReq.Header.Set("Authorization", "Bearer admin-tok")
+	bff.HandleMe(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK || !strings.Contains(adminRec.Body.String(), `"isAdmin":true`) {
+		t.Fatalf("admin GET /auth/me = %d %s, want 200 with isAdmin:true", adminRec.Code, adminRec.Body.String())
+	}
+
+	// Bearer non-admin -> isAdmin: false.
+	userRec := httptest.NewRecorder()
+	userReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	userReq.Header.Set("Authorization", "Bearer user-tok")
+	bff.HandleMe(userRec, userReq)
+	if userRec.Code != http.StatusOK || !strings.Contains(userRec.Body.String(), `"isAdmin":false`) {
+		t.Fatalf("non-admin GET /auth/me = %d %s, want 200 with isAdmin:false", userRec.Code, userRec.Body.String())
+	}
+
+	// Session cookie admin -> isAdmin: true.
+	cookieRec := httptest.NewRecorder()
+	if _, err := sm.IssueSession(cookieRec, adminCaller); err != nil {
+		t.Fatalf("IssueSession: %v", err)
+	}
+	sessCookie := findCookie(cookieRec.Result().Cookies(), SessionCookieName)
+	meCookieRec := httptest.NewRecorder()
+	meCookieReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	meCookieReq.AddCookie(sessCookie)
+	bff.HandleMe(meCookieRec, meCookieReq)
+	if meCookieRec.Code != http.StatusOK || !strings.Contains(meCookieRec.Body.String(), `"isAdmin":true`) {
+		t.Fatalf("cookie admin GET /auth/me = %d %s, want 200 with isAdmin:true", meCookieRec.Code, meCookieRec.Body.String())
 	}
 }
 
