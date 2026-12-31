@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -128,29 +129,51 @@ func CallerFromContext(ctx context.Context) (controlplane.Caller, bool) {
 
 // RequireAuth wraps next with fail-closed Bearer authentication middleware.
 func RequireAuth(auth Authenticator, next http.Handler) http.Handler {
+	return RequireAuthWithSessions(auth, nil, next)
+}
+
+// RequireAuthWithSessions authenticates requests via either Authorization Bearer tokens or
+// encrypted BFF session cookies (enforcing double-submit CSRF + Origin checks on cookie mutations).
+func RequireAuthWithSessions(auth Authenticator, sessions *controlplane.SessionManager, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth == nil {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
 		vals := r.Header.Values("Authorization")
-		if len(vals) != 1 {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		if len(vals) > 0 {
+			if auth == nil || len(vals) != 1 {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			header := vals[0]
+			token, ok := strings.CutPrefix(header, "Bearer ")
+			if !ok || token == "" || strings.TrimSpace(token) != token || strings.ContainsAny(token, " \t\r\n") {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			caller, err := auth.Authenticate(r.Context(), token)
+			if err != nil || strings.TrimSpace(caller.Subject) == "" {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			ctx := context.WithValue(r.Context(), callerContextKey{}, caller)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		header := vals[0]
-		token, ok := strings.CutPrefix(header, "Bearer ")
-		if !ok || token == "" || strings.TrimSpace(token) != token || strings.ContainsAny(token, " \t\r\n") {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+
+		if sessions != nil && len(r.CookiesNamed(controlplane.SessionCookieName)) > 0 {
+			caller, sessionCSRF, ok := sessions.AuthenticateRequest(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if err := sessions.ValidateCSRF(r, sessionCSRF); err != nil {
+				writeJSONError(w, http.StatusForbidden, "csrf validation failed")
+				return
+			}
+			ctx := context.WithValue(r.Context(), callerContextKey{}, caller)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		caller, err := auth.Authenticate(r.Context(), token)
-		if err != nil || strings.TrimSpace(caller.Subject) == "" {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		ctx := context.WithValue(r.Context(), callerContextKey{}, caller)
-		next.ServeHTTP(w, r.WithContext(ctx))
+
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 	})
 }
 
@@ -163,15 +186,55 @@ type onboardUserResponse struct {
 	DisplayName string `json:"displayName,omitempty"`
 }
 
+type createAPIKeyRequest struct {
+	Name string `json:"name"`
+}
+
+type sandboxChatRequest struct {
+	Namespace string `json:"namespace,omitempty"`
+	Message   string `json:"message"`
+}
+
+type setUserCredentialsRequest struct {
+	ProjectID       string          `json:"projectID"`
+	CredentialsJSON json.RawMessage `json:"credentialsJSON"`
+}
+
+type writeMCPCredentialsRequest struct {
+	Credentials map[string]string `json:"credentials"`
+}
+
+// HandlerOptions configures optional authorization and browser BFF session auth on the HTTP handler.
+type HandlerOptions struct {
+	Authorizer internalauth.Authorizer
+	Sessions   *controlplane.SessionManager
+	BFFHandler *controlplane.BFFHandler
+}
+
 // NewHandler wires all control-plane HTTP routes, keeping health and public key discovery
 // unauthenticated while protecting all mutation and token-minting endpoints with RequireAuth.
 func NewHandler(svc *controlplane.Service, auth Authenticator) http.Handler {
-	return NewHandlerWithAuthorizer(svc, auth, nil)
+	return NewHandlerWithOptions(svc, auth, HandlerOptions{})
 }
 
 // NewHandlerWithAuthorizer wires all control-plane HTTP routes with RequireAuth and optional
 // SubjectAccessReview authorization on Kennel creation, resume, and token minting.
 func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, authz internalauth.Authorizer) http.Handler {
+	return NewHandlerWithOptions(svc, auth, HandlerOptions{Authorizer: authz})
+}
+
+// NewHandlerWithOptions wires all Step 2 control-plane HTTP routes, optional SAR authorization,
+// BFF OIDC/session-cookie auth + CSRF protection, and the embedded Web UI SPA.
+func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts HandlerOptions) http.Handler {
+	authz := opts.Authorizer
+	sessions := opts.Sessions
+	if sessions == nil && opts.BFFHandler != nil {
+		sessions = opts.BFFHandler.Sessions()
+	}
+	protect := func(fn http.HandlerFunc) http.Handler {
+		return RequireAuthWithSessions(auth, sessions, fn)
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -201,7 +264,7 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 		_, _ = w.Write(keySet)
 	})
 
-	mux.Handle("POST /v1/users/onboard", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /v1/users/onboard", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -229,9 +292,135 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			Team:        user.Spec.Team,
 			DisplayName: user.Spec.DisplayName,
 		})
-	})))
+	}))
 
-	mux.Handle("POST /v1/sandboxes", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /v1/users/me", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		resp, err := svc.GetUser(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.Handle("POST /v1/users/credentials", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req setUserCredentialsRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		credsBytes := bytes.TrimSpace(req.CredentialsJSON)
+		if len(credsBytes) > 0 && credsBytes[0] == '"' {
+			var asString string
+			if err := json.Unmarshal(credsBytes, &asString); err != nil {
+				writeServiceError(w, fmt.Errorf("%w: credentialsJSON must be a valid JSON object", controlplane.ErrInvalidArgument))
+				return
+			}
+			credsBytes = []byte(asString)
+		}
+		if err := svc.SetUserCredentials(r.Context(), caller, req.ProjectID, credsBytes); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+	}))
+
+	mux.Handle("POST /v1/users/credentials/mcp", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req writeMCPCredentialsRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		backendPath, err := svc.WriteMCPCredentials(r.Context(), caller, req.Credentials)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":      "saved",
+			"backendPath": backendPath,
+		})
+	}))
+
+	mux.Handle("GET /v1/profiles", protect(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := CallerFromContext(r.Context()); !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		profiles, err := svc.ListProfiles(r.Context())
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+	}))
+
+	mux.Handle("GET /v1/keys", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		keys, err := svc.ListAPIKeys(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+	}))
+
+	mux.Handle("POST /v1/keys", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req createAPIKeyRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		res, err := svc.CreateAPIKey(r.Context(), caller, req.Name)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.Handle("DELETE /v1/keys/{id}", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		id := r.PathValue("id")
+		if err := svc.DeleteAPIKey(r.Context(), caller, id); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	}))
+
+	mux.Handle("POST /v1/sandboxes", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -268,9 +457,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
-	})))
+	}))
 
-	mux.Handle("POST /v1/sandboxes/resume", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /v1/sandboxes/resume", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -307,9 +496,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
-	})))
+	}))
 
-	mux.Handle("POST /v1/tokens/mint", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /v1/tokens/mint", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -346,9 +535,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
-	})))
+	}))
 
-	mux.Handle("GET /v1/sandboxes", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /v1/sandboxes", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -371,9 +560,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sandboxes": items})
-	})))
+	}))
 
-	mux.Handle("GET /v1/sandboxes/{name}", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /v1/sandboxes/{name}", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -402,9 +591,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sandbox": item})
-	})))
+	}))
 
-	mux.Handle("POST /v1/sandboxes/suspend", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("POST /v1/sandboxes/suspend", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -440,9 +629,9 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "suspended"})
-	})))
+	}))
 
-	mux.Handle("DELETE /v1/sandboxes/{name}", RequireAuth(auth, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("DELETE /v1/sandboxes/{name}", protect(func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -453,9 +642,68 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
 			return
 		}
+		var dryRun bool
+		switch strings.TrimSpace(r.URL.Query().Get("dryRun")) {
+		case "", "false":
+			dryRun = false
+		case "true":
+			dryRun = true
+		default:
+			writeServiceError(w, fmt.Errorf("%w: dryRun must be true or false", controlplane.ErrInvalidArgument))
+			return
+		}
 		ns := identity.NamespaceForSubject(caller.Subject)
 		if qns := strings.TrimSpace(r.URL.Query().Get("namespace")); qns != "" && qns != ns {
 			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
+		if authz != nil {
+			verb := "delete"
+			if dryRun {
+				verb = "get"
+			}
+			if err := authz.Authorize(r.Context(), caller, internalauth.ResourceAttributes{
+				Namespace: ns,
+				Group:     agentfarmv1alpha1.GroupVersion.Group,
+				Resource:  "kennels",
+				Verb:      verb,
+				Name:      name,
+			}); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		resp, err := svc.DeleteSandboxWithDryRun(r.Context(), caller, ns, name, dryRun)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.Handle("POST /v1/sandboxes/{name}/chat", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		name := r.PathValue("name")
+		if name == "" || len(validation.IsDNS1123Label(name)) != 0 {
+			writeServiceError(w, fmt.Errorf("%w: name must be a valid DNS-1123 label", controlplane.ErrInvalidArgument))
+			return
+		}
+		var req sandboxChatRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		ns := identity.NamespaceForSubject(caller.Subject)
+		if strings.TrimSpace(req.Namespace) != "" && req.Namespace != ns {
+			writeServiceError(w, fmt.Errorf("%w: namespace does not match caller identity", controlplane.ErrPermissionDenied))
+			return
+		}
+		if strings.TrimSpace(req.Message) == "" {
+			writeServiceError(w, fmt.Errorf("%w: message is required", controlplane.ErrInvalidArgument))
 			return
 		}
 		if authz != nil {
@@ -463,22 +711,67 @@ func NewHandlerWithAuthorizer(svc *controlplane.Service, auth Authenticator, aut
 				Namespace: ns,
 				Group:     agentfarmv1alpha1.GroupVersion.Group,
 				Resource:  "kennels",
-				Verb:      "delete",
+				Verb:      "get",
 				Name:      name,
 			}); err != nil {
 				writeServiceError(w, err)
 				return
 			}
 		}
-		if err := svc.DeleteSandbox(r.Context(), caller, controlplane.DeleteSandboxRequest{
-			Namespace:  ns,
-			KennelName: name,
-		}); err != nil {
-			writeServiceError(w, err)
+
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+
+		startedSSE := false
+		startSSE := func() {
+			if startedSSE {
+				return
+			}
+			startedSSE = true
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+		}
+
+		err := svc.StreamSandboxChat(r.Context(), caller, ns, name, req.Message, func(chunk string) error {
+			startSSE()
+			data, marshalErr := json.Marshal(map[string]string{"text": chunk})
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if _, writeErr := fmt.Fprintf(w, "event: chunk\ndata: %s\n\n", data); writeErr != nil {
+				return writeErr
+			}
+			_ = rc.Flush()
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
+			if !startedSSE {
+				writeServiceError(w, err)
+				return
+			}
+			ctrl.Log.WithName("sandbox-controlplane").Error(err, "sandbox chat stream failed")
+			errData, _ := json.Marshal(map[string]string{"error": "chat stream failed"})
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errData)
+			_ = rc.Flush()
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "deleting"})
-	})))
+
+		startSSE()
+		_, _ = fmt.Fprint(w, "event: done\ndata: {\"done\":true}\n\n")
+		_ = rc.Flush()
+	}))
+
+	if opts.BFFHandler != nil {
+		mux.HandleFunc("GET /auth/login", opts.BFFHandler.HandleLogin)
+		mux.HandleFunc("GET /auth/callback", opts.BFFHandler.HandleCallback)
+		mux.HandleFunc("POST /auth/logout", opts.BFFHandler.HandleLogout)
+		mux.HandleFunc("GET /auth/me", opts.BFFHandler.HandleMe)
+	}
 
 	// Serve embedded self-hosted Web UI SPA on non-API paths.
 	mux.Handle("GET /", webui.Handler())
@@ -613,6 +906,76 @@ func buildAuthenticator(opts authOptions) (Authenticator, error) {
 	return nil, nil
 }
 
+type bffOptions struct {
+	oktaIssuer           string
+	clientID             string
+	clientSecretFile     string
+	redirectURL          string
+	sessionSecretFile    string
+	allowInsecureCookies bool
+	allowInsecureHTTP    bool
+	httpClient           *http.Client
+}
+
+func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager, *controlplane.BFFHandler, error) {
+	hasAny := strings.TrimSpace(opts.clientID) != "" ||
+		strings.TrimSpace(opts.clientSecretFile) != "" ||
+		strings.TrimSpace(opts.redirectURL) != "" ||
+		strings.TrimSpace(opts.sessionSecretFile) != ""
+	if !hasAny {
+		return nil, nil, nil
+	}
+	if strings.TrimSpace(opts.oktaIssuer) == "" {
+		return nil, nil, errors.New("--okta-issuer is required when BFF OIDC flags are set")
+	}
+	if strings.TrimSpace(opts.clientID) == "" {
+		return nil, nil, errors.New("--bff-oidc-client-id is required when BFF OIDC flags are set")
+	}
+	if strings.TrimSpace(opts.redirectURL) == "" {
+		return nil, nil, errors.New("--bff-redirect-url is required when BFF OIDC flags are set")
+	}
+	if strings.TrimSpace(opts.sessionSecretFile) == "" {
+		return nil, nil, errors.New("--bff-session-secret-file is required when BFF OIDC flags are set")
+	}
+	if auth == nil {
+		return nil, nil, errors.New("an authenticator is required when BFF OIDC flags are set")
+	}
+
+	rawSessionSecret, err := os.ReadFile(opts.sessionSecretFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read --bff-session-secret-file: %w", err)
+	}
+	sessionSecret := bytes.TrimRight(rawSessionSecret, "\r\n")
+	sessions, err := controlplane.NewSessionManager(sessionSecret, controlplane.DefaultSessionTTL, opts.allowInsecureCookies)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var clientSecret string
+	if strings.TrimSpace(opts.clientSecretFile) != "" {
+		rawClientSecret, err := os.ReadFile(opts.clientSecretFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read --bff-oidc-client-secret-file: %w", err)
+		}
+		clientSecret = string(bytes.TrimRight(rawClientSecret, "\r\n"))
+	}
+
+	bff, err := controlplane.NewBFFHandler(controlplane.BFFConfig{
+		Issuer:            opts.oktaIssuer,
+		ClientID:          opts.clientID,
+		ClientSecret:      clientSecret,
+		RedirectURL:       opts.redirectURL,
+		Sessions:          sessions,
+		Verifier:          auth,
+		HTTPClient:        opts.httpClient,
+		AllowInsecureHTTP: opts.allowInsecureHTTP,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return sessions, bff, nil
+}
+
 func buildMinter(signingKeyFile, kid string, allowEphemeral bool, ttl time.Duration) (*controlplane.TokenMinter, error) {
 	if strings.TrimSpace(signingKeyFile) != "" {
 		return controlplane.LoadTokenMinterFromFile(signingKeyFile, ttl)
@@ -692,6 +1055,14 @@ func main() {
 	enableOrphanSweeper := flag.Bool("enable-orphan-sweeper", false, "Run periodic background orphan namespace sweeper")
 	orphanSweepInterval := flag.Duration("orphan-sweep-interval", controlplane.DefaultOrphanSweepInterval, "Interval between background orphan namespace sweeps")
 	orphanGracePeriod := flag.Duration("orphan-grace-period", controlplane.DefaultOrphanGracePeriod, "Minimum age before an orphan namespace is eligible for deletion")
+	routerBaseURL := flag.String("router-base-url", "", "Optional sandbox-router base URL used to construct browserURL responses")
+	gatewayURL := flag.String("gateway-url", "", "Optional OpenAI-compatible LLM gateway endpoint for sandbox SSE chat")
+	openUIPromptFile := flag.String("openui-prompt-file", "", "Optional path to OpenUI system prompt file injected into sandbox chat")
+	bffClientID := flag.String("bff-oidc-client-id", "", "OIDC client ID for browser BFF Authorization Code + PKCE login")
+	bffClientSecretFile := flag.String("bff-oidc-client-secret-file", "", "Optional path to file containing OIDC client secret for browser BFF token exchange")
+	bffRedirectURL := flag.String("bff-redirect-url", "", "OIDC callback URL (e.g. https://agentfarm.example.com/auth/callback) for browser BFF login")
+	bffSessionSecretFile := flag.String("bff-session-secret-file", "", "Path to >=32-byte secret file used to encrypt BFF session cookies")
+	allowInsecureCookies := flag.Bool("allow-insecure-cookies", false, "Allow setting BFF session/CSRF cookies without Secure attribute (non-production HTTP only)")
 
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)
@@ -743,6 +1114,10 @@ func main() {
 		logger.Error(err, "Register agentfarm v1alpha1 scheme")
 		os.Exit(1)
 	}
+	if err := extensionsv1beta1.AddToScheme(scheme); err != nil {
+		logger.Error(err, "Register agent-sandbox extensions v1beta1 scheme")
+		os.Exit(1)
+	}
 	k8sClient, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		logger.Error(err, "Create Kubernetes client")
@@ -787,9 +1162,40 @@ func main() {
 		)
 	}
 
+	sessions, bffHandler, err := buildBFF(bffOptions{
+		oktaIssuer:           *oktaIssuer,
+		clientID:             *bffClientID,
+		clientSecretFile:     *bffClientSecretFile,
+		redirectURL:          *bffRedirectURL,
+		sessionSecretFile:    *bffSessionSecretFile,
+		allowInsecureCookies: *allowInsecureCookies,
+	}, auth)
+	if err != nil {
+		logger.Error(err, "Initialize BFF session/OIDC handler")
+		os.Exit(1)
+	}
+
+	var openUISystemPrompt string
+	if strings.TrimSpace(*openUIPromptFile) != "" {
+		promptBytes, err := os.ReadFile(*openUIPromptFile)
+		if err != nil {
+			logger.Error(err, "Read --openui-prompt-file")
+			os.Exit(1)
+		}
+		openUISystemPrompt = string(promptBytes)
+	}
+
 	svc := &controlplane.Service{
-		Client: k8sClient,
-		Minter: minter,
+		Client:             k8sClient,
+		Minter:             minter,
+		RouterBaseURL:      strings.TrimSpace(*routerBaseURL),
+		ConversationStore:  controlplane.NewMemoryConversationStore(),
+		OpenUISystemPrompt: openUISystemPrompt,
+	}
+	if strings.TrimSpace(*gatewayURL) != "" {
+		svc.ChatStreamer = &controlplane.HTTPChatStreamer{
+			Endpoint: strings.TrimSpace(*gatewayURL),
+		}
 	}
 	if *impersonateCaller {
 		svc.UserClient = func(caller controlplane.Caller) (client.Client, error) {
@@ -801,7 +1207,11 @@ func main() {
 			return client.New(impCfg, client.Options{Scheme: scheme, Mapper: k8sClient.RESTMapper()})
 		}
 	}
-	srv := newServer(*listenAddr, NewHandlerWithAuthorizer(svc, auth, authz))
+	srv := newServer(*listenAddr, NewHandlerWithOptions(svc, auth, HandlerOptions{
+		Authorizer: authz,
+		Sessions:   sessions,
+		BFFHandler: bffHandler,
+	}))
 
 	errCh := make(chan error, 3)
 	var srvWG sync.WaitGroup
