@@ -9,6 +9,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --test src/openui.test.ts",
     "build:spec": "npx @openuidev/cli@latest generate src/library.tsx --spec --out dist/openui.spec.json"
   },
   "dependencies": {

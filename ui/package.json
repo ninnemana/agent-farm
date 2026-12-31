@@ -12,7 +12,7 @@
     "build:web": "npm --workspace @agent-farm/web run build",
     "build": "npm run build:tokens && npm run build:web",
     "typecheck": "npm --workspace @agent-farm/core run typecheck && npm --workspace @agent-farm/openui-lib run typecheck && npm --workspace @agent-farm/web run typecheck",
-    "test": "npm --workspace @agent-farm/core run test",
+    "test": "npm --workspace @agent-farm/core run test && npm --workspace @agent-farm/openui-lib run test && npm --workspace @agent-farm/web run test",
     "dev": "npm --workspace @agent-farm/web run dev"
   }
 }
