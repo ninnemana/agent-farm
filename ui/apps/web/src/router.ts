@@ -5,7 +5,10 @@ export type AppRoute =
   | { view: "connect"; sandboxId: string; namespace?: string }
   | { view: "keys" }
   | { view: "onboarding" }
-  | { view: "settings" };
+  | { view: "settings" }
+  | { view: "presets" }
+  | { view: "health" }
+  | { view: "admin-teams" };
 
 export function parseRoute(pathname: string, search = ""): AppRoute {
   const clean = pathname.replace(/\/+$/, "") || "/";
@@ -18,6 +21,9 @@ export function parseRoute(pathname: string, search = ""): AppRoute {
   if (clean === "/keys") return { view: "keys" };
   if (clean === "/onboarding") return { view: "onboarding" };
   if (clean === "/settings") return { view: "settings" };
+  if (clean === "/presets") return { view: "presets" };
+  if (clean === "/health") return { view: "health" };
+  if (clean === "/admin/teams") return { view: "admin-teams" };
 
   const parts = clean.split("/").filter(Boolean);
   if (parts[0] === "sandboxes" && parts.length === 2) {
@@ -49,6 +55,12 @@ export function routeToPath(route: AppRoute): string {
       return "/onboarding";
     case "settings":
       return "/settings";
+    case "presets":
+      return "/presets";
+    case "health":
+      return "/health";
+    case "admin-teams":
+      return "/admin/teams";
     case "chat":
       if (route.sandboxId && route.namespace) {
         return `/sandboxes/${encodeURIComponent(route.namespace)}/${encodeURIComponent(route.sandboxId)}`;

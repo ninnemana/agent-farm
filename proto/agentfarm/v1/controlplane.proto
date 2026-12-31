@@ -95,6 +95,7 @@ message GetUserResponse {
   string team = 5;
   string display_name = 6;
   repeated Condition conditions = 7;
+  bool is_admin = 8;
 }
 
 message Condition {
@@ -202,4 +203,222 @@ message DeleteApiKeyRequest {
 
 message DeleteApiKeyResponse {
   string status = 1;
+}
+
+// PresetService manages personal, team, and read-only built-in Personas, Skills, and Guardrails.
+service PresetService {
+  rpc ListPresets(ListPresetsRequest) returns (ListPresetsResponse);
+  rpc GetPreset(GetPresetRequest) returns (GetPresetResponse);
+  rpc CreatePreset(CreatePresetRequest) returns (CreatePresetResponse);
+  rpc UpdatePreset(UpdatePresetRequest) returns (UpdatePresetResponse);
+  rpc DeletePreset(DeletePresetRequest) returns (DeletePresetResponse);
+}
+
+message PresetSummary {
+  string id = 1;
+  string kind = 2; // persona | skill | guardrail
+  string name = 3;
+  string description = 4;
+  string scope = 5; // personal | team | builtin
+  string owner = 6;
+  string team = 7;
+  bool built_in = 8;
+  string updated_at_rfc3339 = 9;
+}
+
+message PresetDetail {
+  string id = 1;
+  string kind = 2;
+  string name = 3;
+  string description = 4;
+  string scope = 5;
+  string owner = 6;
+  string team = 7;
+  bool built_in = 8;
+  string updated_at_rfc3339 = 9;
+  string content = 10;
+}
+
+message ListPresetsRequest {
+  string scope = 1;
+  string kind = 2;
+}
+
+message ListPresetsResponse {
+  repeated PresetSummary presets = 1;
+}
+
+message GetPresetRequest {
+  string id = 1;
+}
+
+message GetPresetResponse {
+  PresetDetail preset = 1;
+}
+
+message CreatePresetRequest {
+  string kind = 1;
+  string name = 2;
+  string description = 3;
+  string scope = 4;
+  string content = 5;
+}
+
+message CreatePresetResponse {
+  PresetDetail preset = 1;
+}
+
+message UpdatePresetRequest {
+  string id = 1;
+  string kind = 2;
+  string name = 3;
+  string description = 4;
+  string scope = 5;
+  string content = 6;
+}
+
+message UpdatePresetResponse {
+  PresetDetail preset = 1;
+}
+
+message DeletePresetRequest {
+  string id = 1;
+}
+
+message DeletePresetResponse {
+  string status = 1;
+}
+
+// HealthService surfaces real control-plane reconciliation telemetry and requestID correlation.
+service HealthService {
+  rpc GetActivitySummary(GetActivitySummaryRequest) returns (GetActivitySummaryResponse);
+  rpc LookupRequestID(LookupRequestIDRequest) returns (LookupRequestIDResponse);
+}
+
+message QuotaSummary {
+  int32 used = 1;
+  int32 active = 2;
+  int32 terminating = 3;
+  int32 limit = 4;
+}
+
+message StuckDependencyCount {
+  string dependency = 1;
+  int32 count = 2;
+}
+
+message ReconcileEvent {
+  string timestamp_rfc3339 = 1;
+  string namespace = 2;
+  string sandbox_name = 3;
+  string reason = 4;
+  string redacted_message = 5;
+  string request_id = 6;
+  string source = 7;
+}
+
+message GetActivitySummaryRequest {}
+
+message GetActivitySummaryResponse {
+  string scope = 1;
+  QuotaSummary quota = 2;
+  repeated StuckDependencyCount stuck_dependencies = 3;
+  repeated ReconcileEvent events = 4;
+  string generated_at_rfc3339 = 5;
+}
+
+message LookupRequestIDRequest {
+  string request_id = 1;
+}
+
+message LookupRequestIDResponse {
+  string request_id = 1;
+  string otel_trace_url = 2;
+  repeated ReconcileEvent events = 3;
+}
+
+// TeamService manages Team ConfigMaps in agent-sandbox-system (Admin-only).
+service TeamService {
+  rpc ListTeams(ListTeamsRequest) returns (ListTeamsResponse);
+  rpc UpdateTeamMembership(UpdateTeamMembershipRequest) returns (UpdateTeamResponse);
+  rpc UpdateTeamLeads(UpdateTeamLeadsRequest) returns (UpdateTeamResponse);
+}
+
+message TeamSummary {
+  string name = 1;
+  repeated string members = 2;
+  repeated string lead_groups = 3;
+  string budget_notes = 4;
+  string updated_at_rfc3339 = 5;
+}
+
+message ListTeamsRequest {}
+
+message ListTeamsResponse {
+  repeated TeamSummary teams = 1;
+}
+
+message UpdateTeamMembershipRequest {
+  string name = 1;
+  repeated string members = 2;
+  string budget_notes = 3;
+}
+
+message UpdateTeamLeadsRequest {
+  string name = 1;
+  repeated string lead_groups = 2;
+}
+
+message UpdateTeamResponse {
+  TeamSummary team = 1;
+}
+
+// UserAdminService provides platform admin visibility and lifecycle actions over User CRs.
+service UserAdminService {
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
+  rpc ForceDeleteUser(ForceDeleteUserRequest) returns (ForceDeleteUserResponse);
+}
+
+message AdminUserSummary {
+  string name = 1;
+  string email = 2;
+  string display_name = 3;
+  string team = 4;
+  string namespace = 5;
+  repeated Condition conditions = 6;
+  int32 active_sandboxes = 7;
+  int32 terminating_sandboxes = 8;
+  int64 terminating_seconds = 9;
+  repeated string blocking_kennels = 10;
+  repeated string blocking_finalizers = 11;
+}
+
+message ListUsersRequest {}
+
+message ListUsersResponse {
+  repeated AdminUserSummary users = 1;
+}
+
+message DeleteUserRequest {
+  string namespace = 1;
+  bool dry_run = 2;
+}
+
+message DeleteUserResponse {
+  string status = 1;
+  string namespace = 2;
+  repeated string impacted_resources = 3;
+}
+
+message ForceDeleteUserRequest {
+  string namespace = 1;
+  bool acknowledge_orphans = 2;
+}
+
+message ForceDeleteUserResponse {
+  string status = 1;
+  string namespace = 2;
+  repeated string orphaned_resources = 3;
+  string audit_event_ref = 4;
 }

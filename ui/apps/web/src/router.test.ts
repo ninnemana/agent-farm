@@ -8,6 +8,9 @@ test("parseRoute handles all v1 routes and deep links", () => {
   assert.deepEqual(parseRoute("/keys"), { view: "keys" });
   assert.deepEqual(parseRoute("/onboarding"), { view: "onboarding" });
   assert.deepEqual(parseRoute("/settings"), { view: "settings" });
+  assert.deepEqual(parseRoute("/presets"), { view: "presets" });
+  assert.deepEqual(parseRoute("/health"), { view: "health" });
+  assert.deepEqual(parseRoute("/admin/teams"), { view: "admin-teams" });
   assert.deepEqual(parseRoute("/chat"), { view: "chat", sandboxId: undefined });
   assert.deepEqual(parseRoute("/chat", "?sandbox=payments-api"), {
     view: "chat",
@@ -50,6 +53,9 @@ test("routeToPath round-trips back through parseRoute", () => {
     { view: "keys" as const },
     { view: "onboarding" as const },
     { view: "settings" as const },
+    { view: "presets" as const },
+    { view: "health" as const },
+    { view: "admin-teams" as const },
     { view: "chat" as const, sandboxId: "payments-api" },
     {
       view: "chat" as const,

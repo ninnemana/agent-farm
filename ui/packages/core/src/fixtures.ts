@@ -1,3 +1,9 @@
+import type {
+  ActivitySummaryResponse,
+  AdminUserSummary,
+  PresetDetail,
+  TeamSummary,
+} from "./client.ts";
 import type { Sandbox } from "./types.ts";
 
 export const FULL_USER_NAMESPACE = "u-9f2c1a7b4e6d8c0a2b4d6f8e0a2c4e6d";
@@ -160,3 +166,205 @@ export const SAMPLE_OPENUI_FOLLOWUP = [
   'actions = ActionRow([b1])',
   'b1 = ActionButton("Show git diff", "secondary", @ToAssistant("Show git diff for kennel_webhook.go and quota.go"))',
 ].join("\n");
+
+export const BUILTIN_OPENUI_PRESET_ID = "00000000-0000-4000-8000-000000000001";
+
+export const INITIAL_PRESETS: PresetDetail[] = [
+  {
+    id: BUILTIN_OPENUI_PRESET_ID,
+    kind: "persona",
+    name: "Agent Farm OpenUI Chat",
+    description:
+      "Built-in read-only system prompt for generative OpenUI sandbox chat responses.",
+    scope: "builtin",
+    builtIn: true,
+    updatedAt: "2026-12-01T00:00:00Z",
+    content:
+      "You are Agent Farm OpenUI Chat. Respond using concise OpenUI Lang components (Stack, TextBlock, Callout, StatusList, CodeBlock, KeyValueList, ActionRow) grounded in real sandbox outputs.",
+  },
+  {
+    id: "7f42a9d0-1b2c-4e3f-9a10-223344556677",
+    kind: "persona",
+    name: "Principal Go Systems Engineer",
+    description: "Strict concurrency, Kubernetes controller-runtime, and race-safety persona.",
+    scope: "team",
+    owner: "okta|alex",
+    team: "platform",
+    updatedAt: "2026-12-29T18:10:00Z",
+    content:
+      "Prioritize minimal diffs, race-free Go code, explicit error wrapping, and fail-closed authorization checks.",
+  },
+  {
+    id: "2c91b4e1-8d3a-4c11-8f20-998877665544",
+    kind: "skill",
+    name: "Kubernetes envtest Verification",
+    description: "Runs targeted controller tests with envtest and reports structured failures.",
+    scope: "personal",
+    owner: "okta|alex",
+    updatedAt: "2026-12-30T09:30:00Z",
+    content:
+      "Before proposing a controller change, run `go test -race ./internal/controller/...` and summarize exact condition transitions.",
+  },
+  {
+    id: "9d31c7f2-5e4b-4b22-a130-112233445566",
+    kind: "skill",
+    name: "SQL Migration Reviewer",
+    description: "Checks zero-downtime Postgres migration safety and lock impacts.",
+    scope: "team",
+    owner: "okta|alex",
+    team: "platform",
+    updatedAt: "2026-12-28T14:05:00Z",
+    content:
+      "Flag blocking table locks, non-concurrent index creation, and missing rollback steps.",
+  },
+  {
+    id: "4a88e5b3-6f1d-4d33-b240-667788990011",
+    kind: "guardrail",
+    name: "Zero Secret Echoing",
+    description: "Forbids printing tokens, DSN passwords, or API keys in terminal or chat output.",
+    scope: "team",
+    owner: "okta|alex",
+    team: "platform",
+    updatedAt: "2026-12-30T11:45:00Z",
+    content:
+      "Never echo bearer tokens, af_k_ keys, agw_sk_ keys, or secret environment variables into logs, diffs, or assistant responses.",
+  },
+];
+
+export const INITIAL_ACTIVITY_SUMMARY: ActivitySummaryResponse = {
+  scope: "namespace",
+  quota: {
+    used: 5,
+    active: 4,
+    terminating: 1,
+    limit: 5,
+  },
+  stuckDependencies: [
+    { dependency: "CredentialsSynced", count: 1 },
+    { dependency: "GatewayKeyReady", count: 1 },
+    { dependency: "PresetsReady", count: 1 },
+  ],
+  generatedAt: "2026-12-30T15:00:00Z",
+  events: [
+    {
+      timestamp: "2026-12-30T14:59:10Z",
+      namespace: FULL_USER_NAMESPACE,
+      sandboxName: "ml-eval",
+      reason: "QuotaExceeded",
+      message:
+        "Namespace memory/PVC ResourceQuota blocked upstream Sandbox creation while legacy-etl finalizer holds capacity.",
+      requestID: "req_7f3c9a1e2b4d6f80",
+      source: "condition:Ready",
+    },
+    {
+      timestamp: "2026-12-30T14:58:42Z",
+      namespace: FULL_USER_NAMESPACE,
+      sandboxName: "k8s-upgrade",
+      reason: "BackendAuthExpired",
+      message:
+        "ExternalSecret sync retry 1 waiting on refreshed user-credentials secretRef (credentials [REDACTED]).",
+      requestID: "req_91f02a8c4e1209ab",
+      source: "condition:CredentialsSynced",
+    },
+    {
+      timestamp: "2026-12-30T14:55:12Z",
+      namespace: FULL_USER_NAMESPACE,
+      sandboxName: "legacy-etl",
+      reason: "Terminating",
+      message:
+        "Finalizer cleanup in progress: GatewayKey -> presets ConfigMap & ExternalSecret -> upstream Sandbox.",
+      requestID: "req_8b00e4d211c930f4",
+      source: "kennel-operator",
+    },
+    {
+      timestamp: "2026-12-30T12:15:00Z",
+      namespace: FULL_USER_NAMESPACE,
+      sandboxName: "payments-api",
+      reason: "SandboxReady",
+      message: "Sandbox pod and gateway key ready on port 7681.",
+      requestID: "req_4c1d88a0f3b9e201",
+      source: "condition:Ready",
+    },
+  ],
+};
+
+export const INITIAL_ADMIN_TEAMS: TeamSummary[] = [
+  {
+    name: "platform",
+    members: ["alex@company.com", "sam@company.com", "priya@company.com"],
+    leadGroups: ["team-leads:platform"],
+    budgetNotes: "5 sandboxes/user · 4 CPU / 8Gi cap",
+    updatedAt: "2026-12-29T16:00:00Z",
+  },
+  {
+    name: "ml-infra",
+    members: ["jordan@company.com", "maya@company.com"],
+    leadGroups: ["team-leads:ml-infra"],
+    budgetNotes: "5 sandboxes/user · python-ml priority profile",
+    updatedAt: "2026-12-27T11:20:00Z",
+  },
+];
+
+export const INITIAL_ADMIN_USERS: AdminUserSummary[] = [
+  {
+    name: FULL_USER_NAMESPACE,
+    email: "alex@company.com",
+    displayName: "Alex Rivera",
+    team: "platform",
+    namespace: FULL_USER_NAMESPACE,
+    activeSandboxes: 4,
+    terminatingSandboxes: 1,
+    terminatingSeconds: 0,
+    blockingKennels: [],
+    blockingFinalizers: [],
+    conditions: [
+      { type: "NamespaceReady", status: "True", reason: "Created", lastTransitionTime: "2026-12-20T09:00:00Z" },
+      { type: "NamespaceTerminating", status: "False", reason: "Active", lastTransitionTime: "2026-12-20T09:00:00Z" },
+      { type: "Ready", status: "True", reason: "UserReady", lastTransitionTime: "2026-12-20T09:00:05Z" },
+    ],
+  },
+  {
+    name: "u-4c8d2a91e5f70123456789abcdef0123",
+    email: "sam@company.com",
+    displayName: "Sam Chen",
+    team: "platform",
+    namespace: "u-4c8d2a91e5f70123456789abcdef0123",
+    activeSandboxes: 0,
+    terminatingSandboxes: 1,
+    terminatingSeconds: 245,
+    blockingKennels: ["legacy-runner"],
+    blockingFinalizers: [
+      "control-plane.agentfarm.dev/user-cleanup",
+      "control-plane.agentfarm.dev/kennel-cleanup",
+      "kubernetes",
+    ],
+    conditions: [
+      { type: "NamespaceReady", status: "False", reason: "Terminating", lastTransitionTime: "2026-12-30T14:55:55Z" },
+      {
+        type: "NamespaceTerminating",
+        status: "True",
+        reason: "WaitingForKennels",
+        message: "waiting for 1 Kennel(s) to finish deleting",
+        lastTransitionTime: "2026-12-30T14:55:55Z",
+      },
+      { type: "Ready", status: "False", reason: "Terminating", lastTransitionTime: "2026-12-30T14:55:55Z" },
+    ],
+  },
+  {
+    name: "u-7a1e5b9c3d2f8a4b6c0e1d2f3a4b5c6d",
+    email: "jordan@company.com",
+    displayName: "Jordan Patel",
+    team: "ml-infra",
+    namespace: "u-7a1e5b9c3d2f8a4b6c0e1d2f3a4b5c6d",
+    activeSandboxes: 2,
+    terminatingSandboxes: 0,
+    terminatingSeconds: 0,
+    blockingKennels: [],
+    blockingFinalizers: [],
+    conditions: [
+      { type: "NamespaceReady", status: "True", reason: "Created", lastTransitionTime: "2026-12-18T12:00:00Z" },
+      { type: "NamespaceTerminating", status: "False", reason: "Active", lastTransitionTime: "2026-12-18T12:00:00Z" },
+      { type: "Ready", status: "True", reason: "UserReady", lastTransitionTime: "2026-12-18T12:00:02Z" },
+    ],
+  },
+];

@@ -1,15 +1,21 @@
 import {
   createSandboxSchema,
   FULL_USER_NAMESPACE,
+  INITIAL_PRESETS,
   SessionExpiredError,
   tokenStore,
   type CreateSandboxInput,
+  type PresetSummary,
   type RawKennelPhase,
   type Sandbox,
 } from "@agent-farm/core";
 import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { controlPlaneClient, useProfilesQuery } from "../hooks/useControlPlane.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  controlPlaneClient,
+  usePresetsQuery,
+  useProfilesQuery,
+} from "../hooks/useControlPlane.ts";
 
 interface CreateSandboxViewProps {
   existingIds: string[];
@@ -41,6 +47,24 @@ export function CreateSandboxView({
   onNotify,
 }: CreateSandboxViewProps) {
   const { profiles } = useProfilesQuery(dataMode === "live", onSessionExpired);
+  const { presets: livePresets } = usePresetsQuery(dataMode === "live", onSessionExpired);
+  const availablePresets: PresetSummary[] =
+    dataMode === "live" ? (livePresets ?? []) : INITIAL_PRESETS;
+  const personaPresets = useMemo(
+    () => availablePresets.filter((p) => p.kind === "persona"),
+    [availablePresets]
+  );
+  const skillPresets = useMemo(
+    () => availablePresets.filter((p) => p.kind === "skill"),
+    [availablePresets]
+  );
+  const guardrailPresets = useMemo(
+    () => availablePresets.filter((p) => p.kind === "guardrail"),
+    [availablePresets]
+  );
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
+  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
+  const [selectedGuardrailIds, setSelectedGuardrailIds] = useState<string[]>([]);
   const [profile, setProfile] = useState(profiles[0]?.name ?? "terminal");
   const [name, setName] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -100,6 +124,12 @@ export function CreateSandboxView({
       .filter(Boolean)
       .map((s) => Number(s));
 
+    const selectedPresets = [
+      ...(selectedPersonaId ? [selectedPersonaId] : []),
+      ...selectedSkillIds,
+      ...selectedGuardrailIds,
+    ];
+
     const payload: CreateSandboxInput = {
       name: name.trim(),
       profile,
@@ -110,6 +140,7 @@ export function CreateSandboxView({
       failedPodPolicy,
       deletionPolicy,
       mcpServerNames,
+      presets: selectedPresets,
       overrides: showAdvanced
         ? {
             cpu: Number(cpu),
@@ -260,6 +291,17 @@ export function CreateSandboxView({
     }, 250);
   };
 
+  const togglePresetId = (
+    id: string,
+    setter: React.Dispatch<React.SetStateAction<string[]>>
+  ) => {
+    setter((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const selectedPresetsCount =
+    (selectedPersonaId ? 1 : 0) + selectedSkillIds.length + selectedGuardrailIds.length;
   const quotaFull = quotaUsed >= quotaLimit;
 
   return (
@@ -537,7 +579,87 @@ export function CreateSandboxView({
             ) : null}
           </fieldset>
 
-          {/* Step 4: Progressive Disclosure Advanced Overrides */}
+          {/* Optional Presets Picker (Persona single-select, Skills & Guardrails multi-select) */}
+          <fieldset className="grid gap-3 border-t border-border pt-5">
+            <legend className="text-[15px] font-semibold text-foreground">
+              4. Presets (Optional — Persona, Skills &amp; Guardrails)
+            </legend>
+            <p className="text-xs text-muted-foreground">
+              Selected preset UUIDs are mounted read-only as a <code>PresetsReady</code> ConfigMap inside the sandbox.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-1.5 rounded-md border border-border bg-surface-chrome p-3">
+                <label htmlFor="preset-persona-picker" className="text-xs font-semibold text-foreground">
+                  Persona (single-select)
+                </label>
+                <select
+                  id="preset-persona-picker"
+                  value={selectedPersonaId}
+                  onChange={(e) => setSelectedPersonaId(e.target.value)}
+                  className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                >
+                  <option value="">None</option>
+                  {personaPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid gap-1.5 rounded-md border border-border bg-surface-chrome p-3">
+                <span className="text-xs font-semibold text-foreground">
+                  Skills (multi-select)
+                </span>
+                {skillPresets.length === 0 ? (
+                  <span className="text-xs text-muted-foreground">No skills available</span>
+                ) : (
+                  <div className="grid gap-1">
+                    {skillPresets.map((p) => (
+                      <label
+                        key={p.id}
+                        className="flex cursor-pointer items-center gap-2 text-xs text-foreground"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedSkillIds.includes(p.id)}
+                          onChange={() => togglePresetId(p.id, setSelectedSkillIds)}
+                        />
+                        <span className="truncate">{p.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-1.5 rounded-md border border-border bg-surface-chrome p-3">
+                <span className="text-xs font-semibold text-foreground">
+                  Guardrails (multi-select)
+                </span>
+                {guardrailPresets.length === 0 ? (
+                  <span className="text-xs text-muted-foreground">No guardrails available</span>
+                ) : (
+                  <div className="grid gap-1">
+                    {guardrailPresets.map((p) => (
+                      <label
+                        key={p.id}
+                        className="flex cursor-pointer items-center gap-2 text-xs text-foreground"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedGuardrailIds.includes(p.id)}
+                          onChange={() => togglePresetId(p.id, setSelectedGuardrailIds)}
+                        />
+                        <span className="truncate">{p.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </fieldset>
+
+          {/* Step 5: Progressive Disclosure Advanced Overrides */}
           <div className="border-t border-border pt-5">
             <button
               type="button"
@@ -550,7 +672,7 @@ export function CreateSandboxView({
               ) : (
                 <ChevronRight className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>4. Lifecycle Policies &amp; Resource Overrides</span>
+              <span>5. Lifecycle Policies &amp; Resource Overrides</span>
             </button>
 
             {showAdvanced ? (
@@ -661,6 +783,12 @@ export function CreateSandboxView({
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Credentials</dt>
               <dd className="font-mono text-foreground">{credMode}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-muted-foreground">Presets</dt>
+              <dd className="font-mono tabular-nums text-foreground">
+                {selectedPresetsCount > 0 ? `${selectedPresetsCount} selected` : "None"}
+              </dd>
             </div>
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Auto-delete TTL</dt>

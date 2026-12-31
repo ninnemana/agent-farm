@@ -2,10 +2,17 @@ import { z } from "zod";
 
 const DNS_1123_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 const GITHUB_REPO_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/;
-const REQUEST_ID_RE = /^[A-Za-z0-9._:-]+$/;
+export const REQUEST_ID_RE = /^[A-Za-z0-9._:-]+$/;
 const POSIX_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DIGEST_IMAGE_RE = /@sha256:[0-9a-f]{64}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FORBIDDEN_ENV_PREFIXES = ["ANTHROPIC_", "OPENAI_", "FUBOTIC_", "AGENTFARM_"] as const;
+
+export const requestIdSchema = z
+  .string()
+  .min(1, "Enter a requestID to look up.")
+  .max(128, "requestID must be 128 characters or fewer.")
+  .regex(REQUEST_ID_RE, "Only alphanumeric characters and . _ : - are allowed.");
 
 export const sandboxIdSchema = z
   .string()
@@ -48,6 +55,10 @@ export const createSandboxSchema = z
     mcpServerNames: z
       .array(z.string().regex(DNS_1123_LABEL, "Each MCP server name must be a DNS-1123 label."))
       .max(16, "At most 16 MCP server names are allowed.")
+      .default([]),
+    presets: z
+      .array(z.string().regex(UUID_RE, "Each preset must be a valid UUID."))
+      .max(16, "At most 16 presets are allowed.")
       .default([]),
     overrides: z
       .object({

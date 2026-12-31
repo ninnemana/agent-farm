@@ -10,7 +10,12 @@ import {
   type Sandbox,
 } from "@agent-farm/core";
 import {
+  fetchActivitySummaryForQuery,
+  fetchAdminTeamsForQuery,
+  fetchAdminUsersForQuery,
   fetchApiKeysForQuery,
+  fetchCurrentUserForQuery,
+  fetchPresetsForQuery,
   fetchProfilesForQuery,
   fetchSandboxesForQuery,
   MAX_QUERY_RETRIES,
@@ -256,4 +261,76 @@ test("retryAuthQueries clears session expiry, invalidates all queries, and refet
     }
   );
   assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries", "refetchSandboxes"]);
+});
+
+test("fetchCurrentUserForQuery rethrows 401 and fails closed on 404/offline", async () => {
+  const adminUser = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => ({
+      name: "u-admin",
+      namespace: "u-admin",
+      subject: "okta|admin",
+      email: "admin@example.com",
+      isAdmin: true,
+    }),
+  });
+  assert.equal(adminUser?.isAdmin, true);
+
+  const notOnboarded = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => {
+      throw new ControlPlaneApiError(404, "not found");
+    },
+  });
+  assert.equal(notOnboarded, null);
+
+  await assert.rejects(
+    () =>
+      fetchCurrentUserForQuery({
+        getCurrentUser: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
+});
+
+test("v1.5 Presets, Health, and Admin fetchers never swallow 401 or 403 into demo fixtures", async () => {
+  await assert.rejects(
+    () =>
+      fetchPresetsForQuery({
+        listPresets: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
+
+  await assert.rejects(
+    () =>
+      fetchActivitySummaryForQuery({
+        getActivitySummary: async () => {
+          throw new ControlPlaneApiError(500, "Internal Server Error");
+        },
+      }),
+    (err: unknown) => err instanceof ControlPlaneApiError && err.status === 500
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAdminTeamsForQuery({
+        listAdminTeams: async () => {
+          throw new ControlPlaneApiError(403, "Forbidden");
+        },
+      }),
+    (err: unknown) => err instanceof ControlPlaneApiError && err.status === 403
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAdminUsersForQuery({
+        listAdminUsers: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
 });
