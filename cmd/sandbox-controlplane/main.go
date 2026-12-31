@@ -908,6 +908,7 @@ func buildAuthenticator(opts authOptions) (Authenticator, error) {
 
 type bffOptions struct {
 	oktaIssuer           string
+	oktaGroupsClaim      string
 	clientID             string
 	clientSecretFile     string
 	redirectURL          string
@@ -960,13 +961,33 @@ func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager
 		clientSecret = string(bytes.TrimRight(rawClientSecret, "\r\n"))
 	}
 
+	verifier := auth
+	if _, ok := auth.(*internalauth.OktaAuthenticator); ok {
+		// Okta ID tokens carry aud == client_id (and no cid), whereas API Bearer access
+		// tokens carry aud == auth server audience (e.g. api://default) and typically omit
+		// email/name. Use a dedicated ID-token verifier for BFF callbacks so profile claims
+		// are preserved without weakening Bearer API validation.
+		idTokenVerifier, err := internalauth.NewOktaAuthenticator(internalauth.OktaConfig{
+			Issuer:            opts.oktaIssuer,
+			Audience:          opts.clientID,
+			ClientID:          "",
+			GroupsClaim:       opts.oktaGroupsClaim,
+			HTTPClient:        opts.httpClient,
+			AllowInsecureHTTP: opts.allowInsecureHTTP,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize BFF ID-token verifier: %w", err)
+		}
+		verifier = idTokenVerifier
+	}
+
 	bff, err := controlplane.NewBFFHandler(controlplane.BFFConfig{
 		Issuer:            opts.oktaIssuer,
 		ClientID:          opts.clientID,
 		ClientSecret:      clientSecret,
 		RedirectURL:       opts.redirectURL,
 		Sessions:          sessions,
-		Verifier:          auth,
+		Verifier:          verifier,
 		HTTPClient:        opts.httpClient,
 		AllowInsecureHTTP: opts.allowInsecureHTTP,
 	})
@@ -1164,6 +1185,7 @@ func main() {
 
 	sessions, bffHandler, err := buildBFF(bffOptions{
 		oktaIssuer:           *oktaIssuer,
+		oktaGroupsClaim:      *oktaGroupsClaim,
 		clientID:             *bffClientID,
 		clientSecretFile:     *bffClientSecretFile,
 		redirectURL:          *bffRedirectURL,

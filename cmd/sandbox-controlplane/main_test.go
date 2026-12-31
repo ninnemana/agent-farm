@@ -1496,3 +1496,230 @@ func TestBuildBFF(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildBFF_OktaSplitAudience(t *testing.T) {
+	const (
+		bffClientID = "okta-bff-web-client"
+		apiAudience = "api://default"
+		keyID       = "okta-test-key-1"
+	)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+
+	signJWT := func(claims map[string]any) string {
+		t.Helper()
+		headerJSON, err := json.Marshal(map[string]string{
+			"alg": "EdDSA",
+			"typ": "JWT",
+			"kid": keyID,
+		})
+		if err != nil {
+			t.Fatalf("marshal header: %v", err)
+		}
+		claimsJSON, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatalf("marshal claims: %v", err)
+		}
+		signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+		sig := ed25519.Sign(priv, []byte(signingInput))
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	runCase := func(t *testing.T, oktaGroupsClaim, idTokenGroupsKey string) {
+		t.Helper()
+		now := time.Now().UTC()
+		var (
+			srv         *httptest.Server
+			idToken     string
+			accessToken string
+		)
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 srv.URL,
+				"jwks_uri":               srv.URL + "/jwks",
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+			})
+		})
+		mux.HandleFunc("GET /jwks", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{{
+					"kty": "OKP",
+					"crv": "Ed25519",
+					"kid": keyID,
+					"use": "sig",
+					"alg": "EdDSA",
+					"x":   base64.RawURLEncoding.EncodeToString(pub),
+				}},
+			})
+		})
+		mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "code-split" {
+				http.Error(w, "invalid grant", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":     idToken,
+				"access_token": accessToken,
+				"token_type":   "Bearer",
+			})
+		})
+		srv = httptest.NewServer(mux)
+		defer srv.Close()
+
+		// id_token: aud == clientID, carries email/name/groups, NO cid.
+		idClaims := map[string]any{
+			"iss":            srv.URL,
+			"sub":            "okta|alice",
+			"aud":            bffClientID,
+			"iat":            now.Unix(),
+			"exp":            now.Add(15 * time.Minute).Unix(),
+			"email":          "alice@example.com",
+			"name":           "Alice Example",
+			idTokenGroupsKey: []string{"eng", "platform"},
+		}
+		idToken = signJWT(idClaims)
+
+		// access_token: aud == "api://default", carries cid, NO email/name.
+		accessToken = signJWT(map[string]any{
+			"iss": srv.URL,
+			"sub": "okta|alice",
+			"aud": apiAudience,
+			"cid": bffClientID,
+			"iat": now.Unix(),
+			"exp": now.Add(15 * time.Minute).Unix(),
+		})
+
+		dir := t.TempDir()
+		sessFile := filepath.Join(dir, "session.key")
+		secFile := filepath.Join(dir, "client.secret")
+		if err := os.WriteFile(sessFile, bytes.Repeat([]byte("k"), 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secFile, []byte("bff-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		apiAuth, err := internalauth.NewOktaAuthenticator(internalauth.OktaConfig{
+			Issuer:            srv.URL,
+			Audience:          apiAudience,
+			ClientID:          bffClientID,
+			GroupsClaim:       oktaGroupsClaim,
+			HTTPClient:        srv.Client(),
+			AllowInsecureHTTP: true,
+		})
+		if err != nil {
+			t.Fatalf("NewOktaAuthenticator: %v", err)
+		}
+
+		sessions, bff, err := buildBFF(bffOptions{
+			oktaIssuer:           srv.URL,
+			oktaGroupsClaim:      oktaGroupsClaim,
+			clientID:             bffClientID,
+			clientSecretFile:     secFile,
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    true,
+			httpClient:           srv.Client(),
+		}, apiAuth)
+		if err != nil {
+			t.Fatalf("buildBFF: %v", err)
+		}
+
+		svc := newTestControlPlaneService(t)
+		h := NewHandlerWithOptions(svc, apiAuth, HandlerOptions{
+			Sessions:   sessions,
+			BFFHandler: bff,
+		})
+
+		// 1. BFF login + callback verifies id_token and preserves email, name, and groups.
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login?returnTo=/sandboxes", nil))
+		if loginRec.Code != http.StatusFound {
+			t.Fatalf("GET /auth/login = %d, want 302", loginRec.Code)
+		}
+		loc, err := url.Parse(loginRec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse Location: %v", err)
+		}
+		stateCookie := findResponseCookie(loginRec.Result().Cookies(), controlplane.StateCookieName)
+		if stateCookie == nil {
+			t.Fatal("missing OIDC state cookie")
+		}
+
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-split&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.AddCookie(stateCookie)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusFound {
+			t.Fatalf("GET /auth/callback = %d (%s), want 302", cbRec.Code, cbRec.Body.String())
+		}
+		sessCookie := findResponseCookie(cbRec.Result().Cookies(), controlplane.SessionCookieName)
+		if sessCookie == nil {
+			t.Fatalf("expected session cookie, got %+v", cbRec.Result().Cookies())
+		}
+
+		meReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meReq.AddCookie(sessCookie)
+		meRec := httptest.NewRecorder()
+		h.ServeHTTP(meRec, meReq)
+		if meRec.Code != http.StatusOK {
+			t.Fatalf("GET /auth/me = %d (%s), want 200", meRec.Code, meRec.Body.String())
+		}
+		var meResp struct {
+			Authenticated bool                `json:"authenticated"`
+			Caller        controlplane.Caller `json:"caller"`
+		}
+		if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+			t.Fatalf("decode /auth/me: %v", err)
+		}
+		if !meResp.Authenticated ||
+			meResp.Caller.Subject != "okta|alice" ||
+			meResp.Caller.Email != "alice@example.com" ||
+			meResp.Caller.DisplayName != "Alice Example" ||
+			len(meResp.Caller.Groups) != 2 ||
+			meResp.Caller.Groups[0] != "eng" ||
+			meResp.Caller.Groups[1] != "platform" {
+			t.Fatalf("unexpected /auth/me response: %+v", meResp)
+		}
+
+		// 2. Bearer API request with access_token (aud == api://default, cid == clientID) succeeds.
+		atReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+		atReq.Header.Set("Authorization", "Bearer "+accessToken)
+		atRec := httptest.NewRecorder()
+		h.ServeHTTP(atRec, atReq)
+		if atRec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/sandboxes with access_token = %d (%s), want 200", atRec.Code, atRec.Body.String())
+		}
+
+		// 3. Bearer API request with id_token (aud == clientID, no cid) is rejected with 401.
+		idReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+		idReq.Header.Set("Authorization", "Bearer "+idToken)
+		idRec := httptest.NewRecorder()
+		h.ServeHTTP(idRec, idReq)
+		if idRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET /v1/sandboxes with id_token = %d (%s), want 401", idRec.Code, idRec.Body.String())
+		}
+	}
+
+	t.Run("default groups claim fallback", func(t *testing.T) {
+		runCase(t, "", "groups")
+	})
+
+	t.Run("custom okta groups claim", func(t *testing.T) {
+		runCase(t, "agentfarm_groups", "agentfarm_groups")
+	})
+}
