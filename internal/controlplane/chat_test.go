@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	agentfarmv1alpha1 "github.com/agent-farm/agent-farm/api/v1alpha1"
 	"github.com/agent-farm/agent-farm/internal/identity"
@@ -342,4 +343,114 @@ func TestMemoryConversationStore_Concurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestNewChatHTTPClient_AndDefaultNoRedirect(t *testing.T) {
+	c := NewChatHTTPClient()
+	if c.Timeout != 0 {
+		t.Fatalf("NewChatHTTPClient().Timeout = %v, want 0", c.Timeout)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && tr == dt {
+		t.Fatal("NewChatHTTPClient must clone http.DefaultTransport, not mutate it in place")
+	}
+
+	// Default client (when HTTPClient == nil) refuses redirects instead of following them.
+	targetHit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			targetHit = true
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/target", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	streamer := &HTTPChatStreamer{
+		Endpoint: srv.URL + "/start",
+		APIKey:   "do-not-forward-on-redirect",
+	}
+	err := streamer.Stream(context.Background(), ChatStreamRequest{Message: "hi"}, func(string) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected HTTP 302 error when redirect refused, got %v", err)
+	}
+	if targetHit {
+		t.Fatal("HTTPChatStreamer followed redirect instead of refusing it")
+	}
+}
+
+func TestService_GetSandboxChatHistory(t *testing.T) {
+	alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	bobNS := identity.NamespaceForSubject("okta|bob")
+
+	ready := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "ready-box", Namespace: aliceNS, UID: "uid-hist-1"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: alice.Subject},
+		Status:     agentfarmv1alpha1.KennelStatus{Phase: agentfarmv1alpha1.KennelPhaseReady},
+	}
+	suspended := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "paused-box", Namespace: aliceNS, UID: "uid-hist-2"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: alice.Subject},
+		Status:     agentfarmv1alpha1.KennelStatus{Phase: agentfarmv1alpha1.KennelPhaseSuspended},
+	}
+	foreign := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign-box", Namespace: aliceNS, UID: "uid-hist-3"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: "okta|other"},
+		Status:     agentfarmv1alpha1.KennelStatus{Phase: agentfarmv1alpha1.KennelPhaseReady},
+	}
+
+	svc, _, _ := newTestService(t, ready, suspended, foreign)
+	ctx := context.Background()
+
+	// Nil ConversationStore returns empty non-nil slice.
+	turns, err := svc.GetSandboxChatHistory(ctx, alice, aliceNS, "ready-box")
+	if err != nil {
+		t.Fatalf("GetSandboxChatHistory nil store: %v", err)
+	}
+	if turns == nil || len(turns) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", turns)
+	}
+
+	store := NewMemoryConversationStore()
+	_ = store.AppendCompletedTurn(ctx, "uid-hist-1", "hello", "world")
+	_ = store.AppendCompletedTurn(ctx, "uid-hist-2", "before sleep", "saved reply")
+	svc.ConversationStore = store
+
+	// Validation & ownership checks.
+	if _, err := svc.GetSandboxChatHistory(ctx, Caller{}, aliceNS, "ready-box"); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("empty subject err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := svc.GetSandboxChatHistory(ctx, alice, bobNS, "ready-box"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("wrong namespace err = %v, want ErrPermissionDenied", err)
+	}
+	if _, err := svc.GetSandboxChatHistory(ctx, alice, aliceNS, "foreign-box"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("foreign owner err = %v, want ErrPermissionDenied", err)
+	}
+	if _, err := svc.GetSandboxChatHistory(ctx, alice, aliceNS, "missing-box"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing kennel err = %v, want ErrNotFound", err)
+	}
+
+	// Happy path for ready and suspended sandboxes.
+	gotReady, err := svc.GetSandboxChatHistory(ctx, alice, aliceNS, "ready-box")
+	if err != nil {
+		t.Fatalf("GetSandboxChatHistory ready-box: %v", err)
+	}
+	if len(gotReady) != 2 || gotReady[0].Content != "hello" || gotReady[1].Content != "world" {
+		t.Fatalf("unexpected ready history: %+v", gotReady)
+	}
+	gotSuspended, err := svc.GetSandboxChatHistory(ctx, alice, aliceNS, "paused-box")
+	if err != nil {
+		t.Fatalf("GetSandboxChatHistory paused-box: %v", err)
+	}
+	if len(gotSuspended) != 2 || gotSuspended[0].Content != "before sleep" {
+		t.Fatalf("unexpected suspended history: %+v", gotSuspended)
+	}
 }

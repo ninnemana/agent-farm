@@ -229,12 +229,27 @@ func TestSessionManager_ValidateCSRF(t *testing.T) {
 	}
 }
 
+func testMockJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	header, err := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload) + ".mock-sig"
+}
+
 func TestBFFHandler_FullPKCEFlowAndSecurity(t *testing.T) {
 	var (
 		recordedChallenge string
 		recordedClientSec string
 		recordedRedirect  string
 		recordedCode      string
+		issuedIDTok       string
 		idpSrv            *httptest.Server
 	)
 
@@ -242,7 +257,6 @@ func TestBFFHandler_FullPKCEFlowAndSecurity(t *testing.T) {
 		clientID     = "agentfarm-web"
 		clientSecret = "super-secret-oidc-value"
 		redirectURL  = "http://127.0.0.1:8080/auth/callback"
-		issuedIDTok  = "mock-id-token-alice"
 	)
 
 	idpMux := http.NewServeMux()
@@ -296,7 +310,6 @@ func TestBFFHandler_FullPKCEFlowAndSecurity(t *testing.T) {
 	alice := Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "core", DisplayName: "Alice"}
 	verifier := &stubTokenVerifier{
 		tokens: map[string]Caller{
-			issuedIDTok:        alice,
 			"direct-bearer-ok": alice,
 		},
 	}
@@ -373,10 +386,16 @@ func TestBFFHandler_FullPKCEFlowAndSecurity(t *testing.T) {
 		t.Fatalf("scope = %q, want default scopes", q.Get("scope"))
 	}
 	state := q.Get("state")
+	nonce := q.Get("nonce")
 	recordedChallenge = q.Get("code_challenge")
-	if state == "" || recordedChallenge == "" {
-		t.Fatalf("missing state or code_challenge in authorize URL: %v", q)
+	if state == "" || nonce == "" || recordedChallenge == "" {
+		t.Fatalf("missing state, nonce, or code_challenge in authorize URL: %v", q)
 	}
+	issuedIDTok = testMockJWT(t, map[string]any{
+		"sub":   alice.Subject,
+		"nonce": nonce,
+	})
+	verifier.tokens[issuedIDTok] = alice
 	stateCookie := findCookie(loginRec.Result().Cookies(), StateCookieName)
 	if stateCookie == nil || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("unexpected state cookie: %+v", stateCookie)
@@ -642,4 +661,111 @@ func TestBFFHandler_AllowInsecureLoopbackRedirect(t *testing.T) {
 			t.Fatal("expected error for http:// issuer when AllowInsecureHTTP is false")
 		}
 	})
+}
+
+func TestBFFHandler_CallbackRejectsMissingMismatchedOrMalformedNonce(t *testing.T) {
+	cases := []struct {
+		name     string
+		buildTok func(t *testing.T, expectedNonce string) string
+	}{
+		{
+			name: "missing nonce claim",
+			buildTok: func(t *testing.T, _ string) string {
+				return testMockJWT(t, map[string]any{"sub": "okta|alice"})
+			},
+		},
+		{
+			name: "mismatched nonce claim",
+			buildTok: func(t *testing.T, expectedNonce string) string {
+				return testMockJWT(t, map[string]any{"sub": "okta|alice", "nonce": expectedNonce + "-tampered"})
+			},
+		},
+		{
+			name: "non-jwt verified token",
+			buildTok: func(_ *testing.T, _ string) string {
+				return "opaque-non-jwt-id-token"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				idpSrv  *httptest.Server
+				idToken string
+			)
+			idpMux := http.NewServeMux()
+			idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"issuer":                 idpSrv.URL,
+					"authorization_endpoint": idpSrv.URL + "/oauth2/authorize",
+					"token_endpoint":         idpSrv.URL + "/oauth2/token",
+				})
+			})
+			idpMux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"id_token":   idToken,
+					"token_type": "Bearer",
+				})
+			})
+			idpSrv = httptest.NewServer(idpMux)
+			defer idpSrv.Close()
+
+			sm, err := NewSessionManager(testSessionSecret(37), time.Hour, true)
+			if err != nil {
+				t.Fatalf("NewSessionManager: %v", err)
+			}
+			alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+			verifier := &stubTokenVerifier{tokens: map[string]Caller{}}
+
+			bff, err := NewBFFHandler(BFFConfig{
+				Issuer:            idpSrv.URL,
+				ClientID:          "agentfarm-web",
+				RedirectURL:       "http://127.0.0.1:8080/auth/callback",
+				Sessions:          sm,
+				Verifier:          verifier,
+				IDTokenVerifier:   verifier,
+				HTTPClient:        idpSrv.Client(),
+				AllowInsecureHTTP: true,
+			})
+			if err != nil {
+				t.Fatalf("NewBFFHandler: %v", err)
+			}
+
+			loginRec := httptest.NewRecorder()
+			bff.HandleLogin(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+			if loginRec.Code != http.StatusFound {
+				t.Fatalf("GET /auth/login status = %d, want 302", loginRec.Code)
+			}
+			loc, err := url.Parse(loginRec.Header().Get("Location"))
+			if err != nil {
+				t.Fatalf("parse Location: %v", err)
+			}
+			nonce := loc.Query().Get("nonce")
+			if nonce == "" {
+				t.Fatal("missing nonce query parameter on /auth/login redirect")
+			}
+			idToken = tc.buildTok(t, nonce)
+			// Even though idTokenVerifier accepts the token, HandleCallback MUST reject it on nonce mismatch/absence.
+			verifier.tokens[idToken] = alice
+
+			stateCookie := findCookie(loginRec.Result().Cookies(), StateCookieName)
+			if stateCookie == nil {
+				t.Fatalf("missing %s cookie", StateCookieName)
+			}
+			cbRec := httptest.NewRecorder()
+			cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-1&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+			cbReq.AddCookie(stateCookie)
+			bff.HandleCallback(cbRec, cbReq)
+
+			if cbRec.Code != http.StatusUnauthorized {
+				t.Fatalf("GET /auth/callback (%s) status = %d, want 401 (body=%s)", tc.name, cbRec.Code, cbRec.Body.String())
+			}
+			if sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName); sessCookie != nil {
+				t.Fatalf("expected no session cookie on nonce rejection, got %+v", sessCookie)
+			}
+		})
+	}
 }

@@ -78,6 +78,32 @@ spec:
         - --router-deployment={{ .Values.routerKeys.rolloutDeployment }}
         {{- end }}
         {{- end }}
+        {{- if .Values.routerBaseURL }}
+        - --router-base-url={{ .Values.routerBaseURL }}
+        {{- end }}
+        {{- if .Values.gatewayURL }}
+        - --gateway-url={{ .Values.gatewayURL }}
+        {{- end }}
+        {{- if .Values.openuiPrompt.existingConfigMap }}
+        - --openui-prompt-file=/var/run/config/agentfarm/openui/{{ .Values.openuiPrompt.key | default "openui-system-prompt.txt" }}
+        {{- end }}
+        {{- if .Values.bff.enabled }}
+        {{- if .Values.bff.oidcClientID }}
+        - --bff-oidc-client-id={{ .Values.bff.oidcClientID }}
+        {{- end }}
+        {{- if .Values.bff.oidcClientSecretExistingSecret }}
+        - --bff-oidc-client-secret-file=/var/run/secrets/agentfarm/bff-oidc-client-secret/{{ .Values.bff.oidcClientSecretKey | default "client-secret" }}
+        {{- end }}
+        {{- if .Values.bff.redirectURL }}
+        - --bff-redirect-url={{ .Values.bff.redirectURL }}
+        {{- end }}
+        {{- if .Values.bff.sessionSecretExistingSecret }}
+        - --bff-session-secret-file=/var/run/secrets/agentfarm/bff-session-secret/{{ .Values.bff.sessionSecretKey | default "session-secret" }}
+        {{- end }}
+        {{- if .Values.bff.allowInsecureCookies }}
+        - --allow-insecure-cookies
+        {{- end }}
+        {{- end }}
         {{- range .Values.extraArgs }}
         - {{ . | quote }}
         {{- end }}
@@ -104,7 +130,10 @@ spec:
           periodSeconds: 10
         resources:
           {{- toYaml .Values.resources | nindent 10 }}
-        {{- if or .Values.signingKey.existingSecret .Values.bearerTokens.existingSecret }}
+        {{- $hasOpenUIPrompt := .Values.openuiPrompt.existingConfigMap }}
+        {{- $hasBFFClientSecret := and .Values.bff.enabled .Values.bff.oidcClientSecretExistingSecret }}
+        {{- $hasBFFSessionSecret := and .Values.bff.enabled .Values.bff.sessionSecretExistingSecret }}
+        {{- if or .Values.signingKey.existingSecret .Values.bearerTokens.existingSecret $hasOpenUIPrompt $hasBFFClientSecret $hasBFFSessionSecret }}
         volumeMounts:
         {{- if .Values.signingKey.existingSecret }}
         - name: signing-key
@@ -116,8 +145,23 @@ spec:
           mountPath: /var/run/secrets/agentfarm/bearer-tokens
           readOnly: true
         {{- end }}
+        {{- if $hasOpenUIPrompt }}
+        - name: openui-prompt
+          mountPath: /var/run/config/agentfarm/openui
+          readOnly: true
         {{- end }}
-      {{- if or .Values.signingKey.existingSecret .Values.bearerTokens.existingSecret }}
+        {{- if $hasBFFClientSecret }}
+        - name: bff-oidc-client-secret
+          mountPath: /var/run/secrets/agentfarm/bff-oidc-client-secret
+          readOnly: true
+        {{- end }}
+        {{- if $hasBFFSessionSecret }}
+        - name: bff-session-secret
+          mountPath: /var/run/secrets/agentfarm/bff-session-secret
+          readOnly: true
+        {{- end }}
+        {{- end }}
+      {{- if or .Values.signingKey.existingSecret .Values.bearerTokens.existingSecret $hasOpenUIPrompt $hasBFFClientSecret $hasBFFSessionSecret }}
       volumes:
       {{- if .Values.signingKey.existingSecret }}
       - name: signing-key
@@ -128,6 +172,21 @@ spec:
       - name: bearer-tokens
         secret:
           secretName: {{ .Values.bearerTokens.existingSecret }}
+      {{- end }}
+      {{- if $hasOpenUIPrompt }}
+      - name: openui-prompt
+        configMap:
+          name: {{ .Values.openuiPrompt.existingConfigMap }}
+      {{- end }}
+      {{- if $hasBFFClientSecret }}
+      - name: bff-oidc-client-secret
+        secret:
+          secretName: {{ .Values.bff.oidcClientSecretExistingSecret }}
+      {{- end }}
+      {{- if $hasBFFSessionSecret }}
+      - name: bff-session-secret
+        secret:
+          secretName: {{ .Values.bff.sessionSecretExistingSecret }}
       {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

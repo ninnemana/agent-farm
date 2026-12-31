@@ -34,6 +34,23 @@ okta:
   clientID: ""
   groupsClaim: "groups"
 
+routerBaseURL: ""
+gatewayURL: ""
+
+openuiPrompt:
+  existingConfigMap: ""
+  key: "openui-system-prompt.txt"
+
+bff:
+  enabled: false
+  oidcClientID: ""
+  redirectURL: ""
+  oidcClientSecretExistingSecret: ""
+  oidcClientSecretKey: "client-secret"
+  sessionSecretExistingSecret: ""
+  sessionSecretKey: "session-secret"
+  allowInsecureCookies: false
+
 enableSAR: true
 impersonateCaller: true
 

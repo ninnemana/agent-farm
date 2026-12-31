@@ -927,10 +927,18 @@ func TestSandboxControlplaneChartDefaultValues(t *testing.T) {
 		"--router-keys-namespace=",
 		"--router-keys-prefix=",
 		"--router-deployment=",
+		"--router-base-url=",
+		"--gateway-url=",
+		"--openui-prompt-file=",
+		"--bff-oidc-client-id=",
+		"--bff-oidc-client-secret-file=",
+		"--bff-redirect-url=",
+		"--bff-session-secret-file=",
+		"--allow-insecure-cookies",
 	} {
 		for _, arg := range container.Args {
 			if arg == forbiddenPrefix || strings.HasPrefix(arg, forbiddenPrefix) {
-				t.Errorf("Deployment must not pass router-keys arg %q when routerKeys.enabled=false", arg)
+				t.Errorf("Deployment must not pass optional arg %q by default", arg)
 			}
 		}
 	}
@@ -939,6 +947,9 @@ func TestSandboxControlplaneChartDefaultValues(t *testing.T) {
 	for _, vm := range container.VolumeMounts {
 		if vm.MountPath == "/var/run/secrets/agentfarm/signing-key" && vm.ReadOnly {
 			foundSigningMount = true
+		}
+		if strings.HasPrefix(vm.MountPath, "/var/run/secrets/agentfarm/bff-") || vm.MountPath == "/var/run/config/agentfarm/openui" {
+			t.Errorf("Deployment must not mount optional BFF/OpenUI path %q by default", vm.MountPath)
 		}
 	}
 	if !foundSigningMount {
@@ -1225,5 +1236,119 @@ func TestSandboxControlplaneChartFeaturesEnabled(t *testing.T) {
 	disabledRoleBindings := findDocsByKind(disabledDocs, "RoleBinding")
 	if len(disabledRoleBindings) != 1 || disabledRoleBindings[0].Namespace != "router-ns" {
 		t.Errorf("expected router-keys RoleBinding in custom namespace router-ns, got %+v", disabledRoleBindings)
+	}
+}
+
+func TestSandboxControlplaneChartBFFGatewayAndOpenUIPrompt(t *testing.T) {
+	overrides := map[string]any{
+		"routerBaseURL": "https://router.agentfarm.example.com",
+		"gatewayURL":    "https://gateway.agentfarm.example.com/v1/chat/completions",
+		"openuiPrompt": map[string]any{
+			"existingConfigMap": "agentfarm-openui-prompt",
+			"key":               "prompt.txt",
+		},
+		"bff": map[string]any{
+			"enabled":                        true,
+			"oidcClientID":                   "agentfarm-web-client",
+			"redirectURL":                    "https://app.agentfarm.example.com/auth/callback",
+			"oidcClientSecretExistingSecret": "agentfarm-bff-oidc-secret",
+			"oidcClientSecretKey":            "oidc-secret",
+			"sessionSecretExistingSecret":    "agentfarm-bff-session-secret",
+			"sessionSecretKey":               "cookie-key",
+			"allowInsecureCookies":           true,
+		},
+	}
+
+	docs := renderChart(t, "sandbox-controlplane", "prod", "agent-sandbox-system", overrides)
+	deployments := findDocsByKind(docs, "Deployment")
+	if len(deployments) != 1 {
+		t.Fatalf("expected 1 Deployment, got %d", len(deployments))
+	}
+	var dep appsv1.Deployment
+	if err := yaml.Unmarshal(deployments[0].Raw, &dep); err != nil {
+		t.Fatalf("unmarshal Deployment: %v", err)
+	}
+	assertHardenedDeployment(t, &dep)
+
+	container := dep.Spec.Template.Spec.Containers[0]
+	for _, wantArg := range []string{
+		"--router-base-url=https://router.agentfarm.example.com",
+		"--gateway-url=https://gateway.agentfarm.example.com/v1/chat/completions",
+		"--openui-prompt-file=/var/run/config/agentfarm/openui/prompt.txt",
+		"--bff-oidc-client-id=agentfarm-web-client",
+		"--bff-oidc-client-secret-file=/var/run/secrets/agentfarm/bff-oidc-client-secret/oidc-secret",
+		"--bff-redirect-url=https://app.agentfarm.example.com/auth/callback",
+		"--bff-session-secret-file=/var/run/secrets/agentfarm/bff-session-secret/cookie-key",
+		"--allow-insecure-cookies",
+	} {
+		if !slices.Contains(container.Args, wantArg) {
+			t.Errorf("Deployment missing arg %q in %v", wantArg, container.Args)
+		}
+	}
+
+	wantMounts := map[string]bool{
+		"/var/run/config/agentfarm/openui":                  false,
+		"/var/run/secrets/agentfarm/bff-oidc-client-secret": false,
+		"/var/run/secrets/agentfarm/bff-session-secret":     false,
+	}
+	for _, vm := range container.VolumeMounts {
+		if _, tracked := wantMounts[vm.MountPath]; tracked {
+			if !vm.ReadOnly {
+				t.Errorf("volumeMount %q must be readOnly", vm.MountPath)
+			}
+			wantMounts[vm.MountPath] = true
+		}
+	}
+	for path, found := range wantMounts {
+		if !found {
+			t.Errorf("Deployment missing read-only mount %q", path)
+		}
+	}
+
+	var foundPromptCM, foundClientSec, foundSessionSec bool
+	for _, vol := range dep.Spec.Template.Spec.Volumes {
+		switch vol.Name {
+		case "openui-prompt":
+			if vol.ConfigMap != nil && vol.ConfigMap.Name == "agentfarm-openui-prompt" {
+				foundPromptCM = true
+			}
+		case "bff-oidc-client-secret":
+			if vol.Secret != nil && vol.Secret.SecretName == "agentfarm-bff-oidc-secret" {
+				foundClientSec = true
+			}
+		case "bff-session-secret":
+			if vol.Secret != nil && vol.Secret.SecretName == "agentfarm-bff-session-secret" {
+				foundSessionSec = true
+			}
+		}
+	}
+	if !foundPromptCM || !foundClientSec || !foundSessionSec {
+		t.Errorf("missing expected volumes: prompt=%v clientSecret=%v sessionSecret=%v", foundPromptCM, foundClientSec, foundSessionSec)
+	}
+
+	// Verify bff.enabled=false suppresses BFF flags/mounts even if secret names are populated.
+	disabledBFFDocs := renderChart(t, "sandbox-controlplane", "prod", "agent-sandbox-system", map[string]any{
+		"bff": map[string]any{
+			"enabled":                        false,
+			"oidcClientID":                   "should-not-appear",
+			"redirectURL":                    "https://should-not-appear/auth/callback",
+			"oidcClientSecretExistingSecret": "should-not-mount-1",
+			"sessionSecretExistingSecret":    "should-not-mount-2",
+			"allowInsecureCookies":           true,
+		},
+	})
+	var disabledBFFDep appsv1.Deployment
+	if err := yaml.Unmarshal(findDocsByKind(disabledBFFDocs, "Deployment")[0].Raw, &disabledBFFDep); err != nil {
+		t.Fatalf("unmarshal disabled-BFF Deployment: %v", err)
+	}
+	for _, arg := range disabledBFFDep.Spec.Template.Spec.Containers[0].Args {
+		if strings.HasPrefix(arg, "--bff-") || arg == "--allow-insecure-cookies" {
+			t.Errorf("Deployment must not pass BFF arg %q when bff.enabled=false", arg)
+		}
+	}
+	for _, vm := range disabledBFFDep.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if strings.HasPrefix(vm.MountPath, "/var/run/secrets/agentfarm/bff-") {
+			t.Errorf("Deployment must not mount %q when bff.enabled=false", vm.MountPath)
+		}
 	}
 }

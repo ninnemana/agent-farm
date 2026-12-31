@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -950,18 +951,56 @@ func findResponseCookie(cookies []*http.Cookie, name string) *http.Cookie {
 	return nil
 }
 
+type mutableTokenAuthenticator struct {
+	mu     sync.RWMutex
+	tokens map[string]controlplane.Caller
+}
+
+func (a *mutableTokenAuthenticator) Authenticate(_ context.Context, token string) (controlplane.Caller, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	caller, ok := a.tokens[token]
+	if !ok {
+		return controlplane.Caller{}, errors.New("invalid token")
+	}
+	return caller, nil
+}
+
+func (a *mutableTokenAuthenticator) set(token string, caller controlplane.Caller) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.tokens == nil {
+		a.tokens = make(map[string]controlplane.Caller)
+	}
+	a.tokens[token] = caller
+}
+
+func testMainMockJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	h, err := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	p, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(h) + "." +
+		base64.RawURLEncoding.EncodeToString(p) + ".mock-sig"
+}
+
 func TestBFFSessionAuthAndCSRF_EndToEnd(t *testing.T) {
 	alice := controlplane.Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "core", DisplayName: "Alice"}
 	const (
 		clientID     = "agentfarm-ui"
 		clientSecret = "oidc-client-secret-value"
 		redirectURL  = "http://127.0.0.1:8080/auth/callback"
-		idToken      = "oidc-id-token-alice"
 	)
 
 	var (
 		idpSrv            *httptest.Server
 		recordedChallenge string
+		idToken           string
 	)
 	idpMux := http.NewServeMux()
 	idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
@@ -995,12 +1034,7 @@ func TestBFFSessionAuthAndCSRF_EndToEnd(t *testing.T) {
 	idpSrv = httptest.NewServer(idpMux)
 	defer idpSrv.Close()
 
-	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
-		idToken: alice,
-	})
-	if err != nil {
-		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
-	}
+	auth := &mutableTokenAuthenticator{}
 
 	now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
 	secret := bytes.Repeat([]byte("k"), 32)
@@ -1042,11 +1076,14 @@ func TestBFFSessionAuthAndCSRF_EndToEnd(t *testing.T) {
 		t.Fatalf("parse login Location: %v", err)
 	}
 	state := loc.Query().Get("state")
+	nonce := loc.Query().Get("nonce")
 	recordedChallenge = loc.Query().Get("code_challenge")
 	stateCookie := findResponseCookie(loginRec.Result().Cookies(), controlplane.StateCookieName)
-	if state == "" || recordedChallenge == "" || stateCookie == nil {
-		t.Fatalf("missing OIDC login state/challenge/cookie")
+	if state == "" || nonce == "" || recordedChallenge == "" || stateCookie == nil {
+		t.Fatalf("missing OIDC login state/nonce/challenge/cookie")
 	}
+	idToken = testMainMockJWT(t, map[string]any{"sub": alice.Subject, "nonce": nonce})
+	auth.set(idToken, alice)
 
 	// 2. GET /auth/callback exchanges code and issues HttpOnly session + CSRF cookies.
 	cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-abc&state="+url.QueryEscape(state), nil)
@@ -1373,6 +1410,39 @@ func TestStep2HTTPWiring_UsersProfilesDryRunKeysChatAndCredentials(t *testing.T)
 	// Non-Ready kennel returns 412 before starting SSE.
 	if rec := doReq(http.MethodPost, "/v1/sandboxes/booting-box/chat", `{"message":"hi"}`); rec.Code != http.StatusPreconditionFailed {
 		t.Fatalf("chat on Pending kennel = %d, want 412", rec.Code)
+	}
+
+	// Whitespace-padded req.Namespace is trimmed consistently with DELETE.
+	svc.ChatStreamer = &stubChatStreamer{
+		fn: func(_ context.Context, _ controlplane.ChatStreamRequest, onChunk func(string) error) error {
+			return onChunk("trimmed-ok")
+		},
+	}
+	trimmedChatRec := doReq(http.MethodPost, "/v1/sandboxes/dev-box/chat", fmt.Sprintf(`{"namespace":"  %s  ","message":"trimmed"}`, aliceNS))
+	if trimmedChatRec.Code != http.StatusOK || !strings.Contains(trimmedChatRec.Body.String(), "trimmed-ok") {
+		t.Fatalf("POST /v1/sandboxes/dev-box/chat with trimmed namespace = %d (%s), want 200 with trimmed-ok", trimmedChatRec.Code, trimmedChatRec.Body.String())
+	}
+
+	// GET /v1/sandboxes/{name}/chat/history returns persisted turns, checks namespace & SAR.
+	authz.calls = nil
+	histRec := doReq(http.MethodGet, "/v1/sandboxes/dev-box/chat/history", "")
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes/dev-box/chat/history = %d (%s), want 200", histRec.Code, histRec.Body.String())
+	}
+	var histResp struct {
+		Turns []controlplane.ChatTurn `json:"turns"`
+	}
+	if err := json.Unmarshal(histRec.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("decode chat history: %v", err)
+	}
+	if len(histResp.Turns) != 4 || histResp.Turns[2].Content != "trimmed" || histResp.Turns[3].Content != "trimmed-ok" {
+		t.Fatalf("unexpected chat history turns: %+v", histResp.Turns)
+	}
+	if len(authz.calls) != 1 || authz.calls[0].attrs.Verb != "get" || authz.calls[0].attrs.Resource != "kennels" {
+		t.Fatalf("chat history SAR call = %+v, want get kennels", authz.calls)
+	}
+	if badHist := doReq(http.MethodGet, "/v1/sandboxes/dev-box/chat/history?namespace=u-other", ""); badHist.Code != http.StatusForbidden {
+		t.Fatalf("GET chat history wrong namespace = %d, want 403", badHist.Code)
 	}
 
 	// 5. POST /v1/users/credentials & POST /v1/users/credentials/mcp.
@@ -1735,6 +1805,8 @@ func TestBuildBFF_OktaSplitAudience(t *testing.T) {
 		if stateCookie == nil {
 			t.Fatal("missing OIDC state cookie")
 		}
+		idClaims["nonce"] = loc.Query().Get("nonce")
+		idToken = signJWT(idClaims)
 
 		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-split&state="+url.QueryEscape(loc.Query().Get("state")), nil)
 		cbReq.AddCookie(stateCookie)
@@ -1829,4 +1901,114 @@ func TestBuildBFF_OktaSplitAudience(t *testing.T) {
 	t.Run("custom okta groups claim", func(t *testing.T) {
 		runCase(t, "agentfarm_groups", "agentfarm_groups")
 	})
+}
+
+func TestBuildConversationStore(t *testing.T) {
+	// Empty dsnFile defaults to MemoryConversationStore with nil closer.
+	store, closer, err := buildConversationStore("pgx", "")
+	if err != nil {
+		t.Fatalf("buildConversationStore default: %v", err)
+	}
+	if closer != nil {
+		t.Fatal("expected nil closer for default memory conversation store")
+	}
+	if _, ok := store.(*controlplane.MemoryConversationStore); !ok {
+		t.Fatalf("expected *controlplane.MemoryConversationStore, got %T", store)
+	}
+
+	// Missing DSN file returns error.
+	if _, _, err := buildConversationStore("pgx", filepath.Join(t.TempDir(), "missing.dsn")); err == nil {
+		t.Fatal("expected error for missing DSN file")
+	}
+
+	// Empty DSN file returns error.
+	emptyFile := filepath.Join(t.TempDir(), "empty.dsn")
+	if err := os.WriteFile(emptyFile, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := buildConversationStore("pgx", emptyFile); err == nil {
+		t.Fatal("expected error for empty DSN file")
+	}
+
+	// Unknown driver error never leaks DSN password.
+	const secretPass = "SuperSecretConvPassword!"
+	dsnFile := filepath.Join(t.TempDir(), "conv.dsn")
+	if err := os.WriteFile(dsnFile, []byte("postgres://af:"+secretPass+"@db.internal:5432/af"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = buildConversationStore("nonexistent-driver", dsnFile)
+	if err == nil {
+		t.Fatal("expected error for unregistered driver")
+	}
+	if strings.Contains(err.Error(), secretPass) {
+		t.Fatalf("CRITICAL: DSN password leaked in buildConversationStore error: %v", err)
+	}
+}
+
+func TestBuildSecretsWriter(t *testing.T) {
+	svc := newTestControlPlaneService(t)
+
+	// Unconfigured backend returns nil, nil.
+	w, err := buildSecretsWriter(mcpSecretsOptions{}, svc.Client)
+	if err != nil || w != nil {
+		t.Fatalf("buildSecretsWriter empty = (%v, %v), want (nil, nil)", w, err)
+	}
+
+	// Rejects leftover flags when backend is empty.
+	if _, err := buildSecretsWriter(mcpSecretsOptions{endpoint: "https://secrets.example.com"}, svc.Client); err == nil {
+		t.Fatal("expected error when --mcp-secrets-endpoint is set without --mcp-secrets-backend")
+	}
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "vault"}, svc.Client); err == nil {
+		t.Fatal("expected error for unsupported backend")
+	}
+
+	// Kube backend works with empty or explicit namespace and rejects HTTP-only flags.
+	kw, err := buildSecretsWriter(mcpSecretsOptions{backend: "kube", namespace: "mcp-central"}, svc.Client)
+	if err != nil {
+		t.Fatalf("buildSecretsWriter kube: %v", err)
+	}
+	kubeWriter, ok := kw.(*controlplane.KubeSecretSecretsWriter)
+	if !ok || kubeWriter.Namespace != "mcp-central" {
+		t.Fatalf("unexpected kube secrets writer: %#v", kw)
+	}
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "kube", endpoint: "https://secrets.example.com"}, svc.Client); err == nil {
+		t.Fatal("expected error for kube backend with --mcp-secrets-endpoint")
+	}
+
+	// HTTP backend validates endpoint, loads token file, and rejects kube-only flags.
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "http"}, svc.Client); err == nil {
+		t.Fatal("expected error for http backend without endpoint")
+	}
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "http", endpoint: "http://secrets.example.com"}, svc.Client); err == nil {
+		t.Fatal("expected error for non-HTTPS endpoint")
+	}
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "http", endpoint: "https://secrets.example.com", namespace: "ns"}, svc.Client); err == nil {
+		t.Fatal("expected error for http backend with --mcp-secrets-namespace")
+	}
+
+	dir := t.TempDir()
+	emptyTokFile := filepath.Join(dir, "empty.tok")
+	if err := os.WriteFile(emptyTokFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildSecretsWriter(mcpSecretsOptions{backend: "http", endpoint: "https://secrets.example.com", tokenFile: emptyTokFile}, svc.Client); err == nil {
+		t.Fatal("expected error for empty token file")
+	}
+
+	tokFile := filepath.Join(dir, "bridge.tok")
+	if err := os.WriteFile(tokFile, []byte("  bridge-token-123 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hw, err := buildSecretsWriter(mcpSecretsOptions{
+		backend:   "http",
+		endpoint:  "https://secrets.example.com/v1/mcp",
+		tokenFile: tokFile,
+	}, svc.Client)
+	if err != nil {
+		t.Fatalf("buildSecretsWriter http: %v", err)
+	}
+	httpWriter, ok := hw.(*controlplane.HTTPSecretsWriter)
+	if !ok || httpWriter.Endpoint != "https://secrets.example.com/v1/mcp" || httpWriter.BearerToken != "bridge-token-123" {
+		t.Fatalf("unexpected http secrets writer: %#v", hw)
+	}
 }
