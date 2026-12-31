@@ -1,0 +1,18 @@
+{
+  "name": "@agent-farm/tokens",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./dist/tokens.css": "./dist/tokens.css",
+    "./shadcn-bridge.css": "./shadcn-bridge.css",
+    "./base.css": "./base.css"
+  },
+  "scripts": {
+    "build": "tz build --no-lint --quiet"
+  },
+  "devDependencies": {
+    "@terrazzo/cli": "^2.11.1",
+    "@terrazzo/plugin-css": "^2.11.1"
+  }
+}

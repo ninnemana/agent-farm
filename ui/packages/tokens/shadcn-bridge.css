@@ -1,0 +1,41 @@
+/* shadcn/ui semantic aliases mapped from Terrazzo-generated --af-* tokens.
+ * Scoped to :root and .dark so nested .dark subtrees re-evaluate cleanly.
+ */
+:root,
+.dark {
+  --background: var(--af-background);
+  --foreground: var(--af-foreground);
+  --card: var(--af-surface);
+  --card-foreground: var(--af-foreground);
+  --popover: var(--af-surface);
+  --popover-foreground: var(--af-foreground);
+  --primary: var(--af-primary);
+  --primary-foreground: var(--af-on-primary);
+  --secondary: var(--af-secondary);
+  --secondary-foreground: var(--af-on-secondary);
+  --muted: var(--af-surface-subtle);
+  --muted-foreground: var(--af-muted-foreground);
+  --accent: var(--af-surface-subtle);
+  --accent-foreground: var(--af-foreground);
+  --destructive: var(--af-destructive);
+  --destructive-foreground: var(--af-on-destructive);
+  --border: var(--af-border);
+  --input: var(--af-border-strong);
+  --ring: var(--af-ring);
+  --radius: var(--af-radius-md);
+
+  --sidebar: var(--af-surface-chrome);
+  --sidebar-foreground: var(--af-foreground);
+  --sidebar-primary: var(--af-primary);
+  --sidebar-primary-foreground: var(--af-on-primary);
+  --sidebar-accent: var(--af-surface-subtle);
+  --sidebar-accent-foreground: var(--af-foreground);
+  --sidebar-border: var(--af-border);
+  --sidebar-ring: var(--af-ring);
+
+  --chart-1: var(--af-chart-1);
+  --chart-2: var(--af-chart-2);
+  --chart-3: var(--af-chart-3);
+  --chart-4: var(--af-chart-4);
+  --chart-5: var(--af-chart-5);
+}

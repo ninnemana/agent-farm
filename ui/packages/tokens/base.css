@@ -1,0 +1,72 @@
+/* Agent Farm Base Layer
+ * Owns color-scheme, [hidden] cascade safety, browser chrome theming, and reduced-motion.
+ */
+
+:root {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    color-scheme: dark;
+  }
+}
+
+.dark {
+  color-scheme: dark;
+}
+
+@layer base {
+  [hidden]:not([hidden="until-found"]) {
+    display: none !important;
+  }
+
+  html {
+    scroll-padding-top: calc(var(--af-topbar-height) + 16px);
+    scrollbar-color: var(--af-border-strong) transparent;
+  }
+
+  body {
+    font-family: var(--af-font-sans);
+    background-color: var(--af-background);
+    color: var(--af-foreground);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: var(--af-primary);
+    color: var(--af-on-primary);
+  }
+
+  input,
+  textarea,
+  select {
+    caret-color: var(--af-link);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--af-muted-foreground);
+    opacity: 1;
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --af-motion-duration-fast: 0ms;
+    --af-motion-duration-normal: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

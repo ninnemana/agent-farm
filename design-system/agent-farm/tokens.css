@@ -1,0 +1,309 @@
+/* Agent Farm Design Tokens (Light + Dark)
+ * Reference stylesheet matching design-system/agent-farm/tokens.json (W3C DTCG / Terrazzo).
+ *
+ * Single ownership split inside ui/packages/tokens:
+ *   1. dist/tokens.css     (pure Terrazzo-generated --af-* variables from tokens.json)
+ *   2. shadcn-bridge.css   (:root, .dark shadcn semantic aliases --background..--chart-5 ONLY)
+ *   3. base.css            (@layer base browser chrome, color-scheme, [hidden], & reduced-motion rules)
+ *   apps/web/src/index.css imports all three before declaring @custom-variant dark and @theme inline.
+ *
+ * Contrast rule for Dark mode:
+ *   --af-primary (#2563EB) and --af-destructive (#DC2626) are fill-only tokens with #FFFFFF text.
+ *   For foreground links/accent text use --af-link (#2563EB Light / #60A5FA Dark).
+ *   For foreground error text use --af-status-failed (#B91C1C Light / #F87171 Dark).
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Core semantic surfaces & text */
+  --af-background: #F8FAFC;
+  --af-surface: #FFFFFF;
+  --af-surface-chrome: #F4F6FA;
+  --af-surface-subtle: #F1F5F9;
+  --af-row-selected: #EFF6FF;
+  --af-foreground: #0F172A;
+  --af-muted-foreground: #475569;
+
+  /* Borders: decorative hairlines vs WCAG 1.4.11 (>= 3:1) interactive boundaries */
+  --af-border: #E2E8F0;
+  --af-border-strong: #78869B;
+
+  /* Actions, links & focus */
+  --af-primary: #2563EB;
+  --af-primary-hover: #1D4ED8;
+  --af-on-primary: #FFFFFF;
+  --af-link: #2563EB;
+  --af-secondary: #F1F5F9;
+  --af-on-secondary: #0F172A;
+  --af-destructive: #DC2626;
+  --af-destructive-hover: #B91C1C;
+  --af-on-destructive: #FFFFFF;
+  --af-ring: #2563EB;
+
+  /* Semantic sandbox phase & lifecycle status */
+  --af-status-ready: #166534;
+  --af-status-ready-bg: #DCFCE7;
+  --af-status-ready-border: #86EFAC;
+  --af-status-provisioning: #92400E;
+  --af-status-provisioning-bg: #FEF3C7;
+  --af-status-provisioning-border: #FCD34D;
+  --af-status-suspended: #475569;
+  --af-status-suspended-bg: #F1F5F9;
+  --af-status-suspended-border: #CBD5E1;
+  --af-status-failed: #B91C1C;
+  --af-status-failed-bg: #FEE2E2;
+  --af-status-failed-border: #FCA5A5;
+  --af-status-terminating: #5B21B6;
+  --af-status-terminating-bg: #EDE9FE;
+  --af-status-terminating-border: #C4B5FD;
+
+  /* Charts */
+  --af-chart-1: #2563EB;
+  --af-chart-2: #166534;
+  --af-chart-3: #92400E;
+  --af-chart-4: #5B21B6;
+  --af-chart-5: #B91C1C;
+
+  /* Typography (backed by font.* and text.* in tokens.json) */
+  --af-font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --af-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --af-text-xs: 0.75rem;     /* 12px */
+  --af-text-code: 0.8125rem; /* 13px */
+  --af-text-sm: 0.875rem;    /* 14px */
+  --af-text-md: 0.9375rem;   /* 15px */
+  --af-text-xl: 1.25rem;     /* 20px */
+
+  /* Spacing (Density 8/10 — Dense Ops Console) */
+  --af-space-xs: 2px;
+  --af-space-sm: 4px;
+  --af-space-md: 8px;
+  --af-space-lg: 12px;
+  --af-space-xl: 16px;
+  --af-space-2xl: 24px;
+  --af-space-3xl: 32px;
+
+  /* Radii */
+  --af-radius-sm: 4px;
+  --af-radius-md: 6px;
+  --af-radius-lg: 8px;
+  --af-radius-full: 9999px;
+
+  /* Layout & controls */
+  --af-topbar-height: 48px;
+  --af-sidebar-width: 224px;
+  --af-sidebar-rail-width: 56px;
+  --af-inspector-width: 360px;
+  --af-table-row-height: 56px;
+  --af-control-height-sm: 28px;
+  --af-control-height-md: 32px;
+  --af-touch-target-min: 44px;
+
+  /* Z-index scale */
+  --af-z-base: 0;
+  --af-z-sticky: 20;
+  --af-z-drawer: 40;
+  --af-z-popover: 50;
+  --af-z-modal: 60;
+  --af-z-toast: 70;
+
+  /* Elevation (restraint: 1px borders preferred; shadows only on overlays) */
+  --af-shadow-popover: 0 4px 12px #0F172A14;
+  --af-shadow-modal: 0 12px 32px #0F172A29;
+
+  /* Motion (3/10 — Subtle) */
+  --af-motion-duration-fast: 150ms;
+  --af-motion-duration-normal: 200ms;
+  --af-motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* shadcn/ui semantic aliases (applied on both :root and .dark for scoped dark subtrees) */
+:root,
+.dark {
+  --background: var(--af-background);
+  --foreground: var(--af-foreground);
+  --card: var(--af-surface);
+  --card-foreground: var(--af-foreground);
+  --popover: var(--af-surface);
+  --popover-foreground: var(--af-foreground);
+  --primary: var(--af-primary);
+  --primary-foreground: var(--af-on-primary);
+  --secondary: var(--af-secondary);
+  --secondary-foreground: var(--af-on-secondary);
+  --muted: var(--af-surface-subtle);
+  --muted-foreground: var(--af-muted-foreground);
+  --accent: var(--af-surface-subtle);
+  --accent-foreground: var(--af-foreground);
+  --destructive: var(--af-destructive);
+  --destructive-foreground: var(--af-on-destructive);
+  --border: var(--af-border);
+  --input: var(--af-border-strong);
+  --ring: var(--af-ring);
+  --radius: var(--af-radius-md);
+
+  /* shadcn/ui sidebar & chart aliases */
+  --sidebar: var(--af-surface-chrome);
+  --sidebar-foreground: var(--af-foreground);
+  --sidebar-primary: var(--af-primary);
+  --sidebar-primary-foreground: var(--af-on-primary);
+  --sidebar-accent: var(--af-surface-subtle);
+  --sidebar-accent-foreground: var(--af-foreground);
+  --sidebar-border: var(--af-border);
+  --sidebar-ring: var(--af-ring);
+  --chart-1: var(--af-chart-1);
+  --chart-2: var(--af-chart-2);
+  --chart-3: var(--af-chart-3);
+  --chart-4: var(--af-chart-4);
+  --chart-5: var(--af-chart-5);
+}
+
+/* Immediate OS dark-mode support (prevents white flash before JS hydrates) */
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    color-scheme: dark;
+
+    --af-background: #090D16;
+    --af-surface: #111827;
+    --af-surface-chrome: #0D1320;
+    --af-surface-subtle: #1A2234;
+    --af-row-selected: #172540;
+    --af-foreground: #F8FAFC;
+    --af-muted-foreground: #94A3B8;
+
+    --af-border: #263144;
+    --af-border-strong: #64748B;
+
+    --af-primary: #2563EB;
+    --af-primary-hover: #1D4ED8;
+    --af-on-primary: #FFFFFF;
+    --af-link: #60A5FA;
+    --af-secondary: #1E293B;
+    --af-on-secondary: #F8FAFC;
+    --af-destructive: #DC2626;
+    --af-destructive-hover: #B91C1C;
+    --af-on-destructive: #FFFFFF;
+    --af-ring: #60A5FA;
+
+    --af-status-ready: #4ADE80;
+    --af-status-ready-bg: #052E16;
+    --af-status-ready-border: #166534;
+    --af-status-provisioning: #FBBF24;
+    --af-status-provisioning-bg: #422006;
+    --af-status-provisioning-border: #78350F;
+    --af-status-suspended: #94A3B8;
+    --af-status-suspended-bg: #1E293B;
+    --af-status-suspended-border: #334155;
+    --af-status-failed: #F87171;
+    --af-status-failed-bg: #450A0A;
+    --af-status-failed-border: #991B1B;
+    --af-status-terminating: #C4B5FD;
+    --af-status-terminating-bg: #2E1065;
+    --af-status-terminating-border: #6D28D9;
+
+    --af-chart-1: #60A5FA;
+    --af-chart-2: #4ADE80;
+    --af-chart-3: #FBBF24;
+    --af-chart-4: #C4B5FD;
+    --af-chart-5: #F87171;
+
+    --af-shadow-popover: 0 4px 16px #00000073;
+    --af-shadow-modal: 0 16px 40px #000000A6;
+  }
+}
+
+/* Explicit dark-mode toggle class */
+.dark {
+  color-scheme: dark;
+
+  --af-background: #090D16;
+  --af-surface: #111827;
+  --af-surface-chrome: #0D1320;
+  --af-surface-subtle: #1A2234;
+  --af-row-selected: #172540;
+  --af-foreground: #F8FAFC;
+  --af-muted-foreground: #94A3B8;
+
+  --af-border: #263144;
+  --af-border-strong: #64748B;
+
+  --af-primary: #2563EB;
+  --af-primary-hover: #1D4ED8;
+  --af-on-primary: #FFFFFF;
+  --af-link: #60A5FA;
+  --af-secondary: #1E293B;
+  --af-on-secondary: #F8FAFC;
+  --af-destructive: #DC2626;
+  --af-destructive-hover: #B91C1C;
+  --af-on-destructive: #FFFFFF;
+  --af-ring: #60A5FA;
+
+  --af-status-ready: #4ADE80;
+  --af-status-ready-bg: #052E16;
+  --af-status-ready-border: #166534;
+  --af-status-provisioning: #FBBF24;
+  --af-status-provisioning-bg: #422006;
+  --af-status-provisioning-border: #78350F;
+  --af-status-suspended: #94A3B8;
+  --af-status-suspended-bg: #1E293B;
+  --af-status-suspended-border: #334155;
+  --af-status-failed: #F87171;
+  --af-status-failed-bg: #450A0A;
+  --af-status-failed-border: #991B1B;
+  --af-status-terminating: #C4B5FD;
+  --af-status-terminating-bg: #2E1065;
+  --af-status-terminating-border: #6D28D9;
+
+  --af-chart-1: #60A5FA;
+  --af-chart-2: #4ADE80;
+  --af-chart-3: #FBBF24;
+  --af-chart-4: #C4B5FD;
+  --af-chart-5: #F87171;
+
+  --af-shadow-popover: 0 4px 16px #00000073;
+  --af-shadow-modal: 0 16px 40px #000000A6;
+}
+
+/* Base layer: keeps Tailwind v4 utilities higher precedence */
+@layer base {
+  [hidden]:not([hidden="until-found"]) {
+    display: none !important;
+  }
+
+  html {
+    scroll-padding-top: calc(var(--af-topbar-height) + 16px);
+    scrollbar-color: var(--af-border-strong) transparent;
+  }
+
+  ::selection {
+    background: var(--af-primary);
+    color: var(--af-on-primary);
+  }
+
+  input, textarea, select {
+    caret-color: var(--af-link);
+  }
+
+  input::placeholder, textarea::placeholder {
+    color: var(--af-muted-foreground);
+    opacity: 1;
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+}
+
+/* Full reduced-motion compliance (transitions + keyframe animations + scroll) */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --af-motion-duration-fast: 0ms;
+    --af-motion-duration-normal: 0ms;
+  }
+
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

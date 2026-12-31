@@ -1,0 +1,18 @@
+{
+  "name": "agent-farm-ui",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:tokens": "npm --workspace @agent-farm/tokens run build",
+    "build:openui": "npm --workspace @agent-farm/openui-lib run build:spec",
+    "build:web": "npm --workspace @agent-farm/web run build",
+    "build": "npm run build:tokens && npm run build:web",
+    "typecheck": "npm --workspace @agent-farm/core run typecheck && npm --workspace @agent-farm/openui-lib run typecheck && npm --workspace @agent-farm/web run typecheck",
+    "test": "npm --workspace @agent-farm/core run test && npm --workspace @agent-farm/openui-lib run test && npm --workspace @agent-farm/web run test",
+    "dev": "npm --workspace @agent-farm/web run dev"
+  }
+}

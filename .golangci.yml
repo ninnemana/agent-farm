@@ -8,3 +8,9 @@ linters:
     - errcheck
     - ineffassign
     - unused
+  exclusions:
+    rules:
+      - path: ^internal/cli/
+        linters:
+          - errcheck
+        text: 'fmt\.Fprint(f|ln)?'

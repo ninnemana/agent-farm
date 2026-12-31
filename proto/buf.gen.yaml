@@ -1,0 +1,33 @@
+version: v2
+inputs:
+  - directory: proto
+plugins:
+  # Go Protobuf + Connect-Go stubs (matches option go_package in controlplane.proto)
+  - remote: buf.build/protocolbuffers/go
+    out: api/proto/v1
+    opt:
+      - module=github.com/agent-farm/agent-farm/api/proto/v1
+  - remote: buf.build/connectrpc/go
+    out: api/proto/v1
+    opt:
+      - module=github.com/agent-farm/agent-farm/api/proto/v1
+
+  # TypeScript ES / Connect-Web stubs for @agent-farm/core
+  - remote: buf.build/bufbuild/es
+    out: ui/packages/core/src/gen
+    opt:
+      - target=ts
+  - remote: buf.build/connectrpc/es
+    out: ui/packages/core/src/gen
+    opt:
+      - target=ts
+
+  # Swift Protobuf + Connect-Swift stubs for future iOS app
+  - remote: buf.build/apple/swift
+    out: ui/apps/ios/Sources/Gen
+    opt:
+      - Visibility=Public
+  - remote: buf.build/connectrpc/swift
+    out: ui/apps/ios/Sources/Gen
+    opt:
+      - Visibility=Public

@@ -1,0 +1,29 @@
+{
+  "name": "@agent-farm/openui-lib",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./prompt-options": "./src/prompt-options.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build:spec && node --test src/openui.test.ts",
+    "build:spec": "npx -y @openuidev/cli@latest generate src/library.tsx --spec --out dist/openui.spec.json"
+  },
+  "dependencies": {
+    "@openuidev/lang-core": "^1.4.3",
+    "@openuidev/react-lang": "^1.4.3",
+    "lucide-react": "^1.97.0",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "react": "^19.3.1",
+    "typescript": "^7.1.2"
+  }
+}

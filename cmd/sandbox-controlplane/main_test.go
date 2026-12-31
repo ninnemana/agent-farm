@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,11 +26,14 @@ import (
 	"github.com/agent-farm/agent-farm/internal/identity"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -43,6 +48,9 @@ func newTestControlPlaneService(t *testing.T, objs ...client.Object) *controlpla
 	}
 	if err := agentfarmv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme v1alpha1: %v", err)
+	}
+	if err := extensionsv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme extensionsv1beta1: %v", err)
 	}
 	var seq atomic.Int64
 	cl := fake.NewClientBuilder().
@@ -227,6 +235,9 @@ func TestHTTPHandler_EndToEndAndErrorMapping(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/sandboxes status = %d, body = %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/sandboxes Cache-Control = %q, want no-store", got)
+	}
 	var createResp controlplane.CreateSandboxResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
 		t.Fatalf("unmarshal createResp: %v", err)
@@ -240,11 +251,17 @@ func TestHTTPHandler_EndToEndAndErrorMapping(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/sandboxes/resume status = %d, body = %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/sandboxes/resume Cache-Control = %q, want no-store", got)
+	}
 
 	// 4. MintToken happy path.
 	rec = doPost("/v1/tokens/mint", `{"namespace":"`+aliceNS+`","kennelName":"box-1","port":8080,"method":"GET","path":"/"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/tokens/mint status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/tokens/mint Cache-Control = %q, want no-store", got)
 	}
 	var mintResp controlplane.MintTokenResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &mintResp); err != nil {
@@ -813,4 +830,1003 @@ func TestValidateOrphanSweeperConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSandboxLifecycleAndEmbeddedWebUI(t *testing.T) {
+	aliceNS := identity.NamespaceForSubject("okta|alice")
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		"alice-tok": {Subject: "okta|alice", Email: "alice@example.com", Team: "eng"},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+
+	svc := newTestControlPlaneService(t, &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "payments-api",
+			Namespace: aliceNS,
+			UID:       types.UID("uid-payments"),
+		},
+		Spec: agentfarmv1alpha1.KennelSpec{
+			Profile:       "terminal",
+			Owner:         "okta|alice",
+			OperatingMode: agentfarmv1alpha1.OperatingModeRunning,
+		},
+		Status: agentfarmv1alpha1.KennelStatus{
+			Phase: agentfarmv1alpha1.KennelPhaseReady,
+		},
+	})
+	h := NewHandler(svc, auth)
+
+	// 1. Embedded Web UI serves at / with strict CSP.
+	uiReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	uiRec := httptest.NewRecorder()
+	h.ServeHTTP(uiRec, uiReq)
+	if uiRec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", uiRec.Code)
+	}
+	if !strings.Contains(uiRec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("missing strict CSP on GET /: %q", uiRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 2. GET /v1/sandboxes lists caller's Kennels.
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+	listReq.Header.Set("Authorization", "Bearer alice-tok")
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes = %d (%s), want 200", listRec.Code, listRec.Body.String())
+	}
+	var listBody struct {
+		Sandboxes []controlplane.SandboxSummary `json:"sandboxes"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	if len(listBody.Sandboxes) != 1 || listBody.Sandboxes[0].Name != "payments-api" {
+		t.Fatalf("unexpected sandboxes list: %+v", listBody.Sandboxes)
+	}
+
+	// 3. GET /v1/sandboxes/{name} returns single sandbox.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes/payments-api", nil)
+	getReq.Header.Set("Authorization", "Bearer alice-tok")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes/payments-api = %d (%s), want 200", getRec.Code, getRec.Body.String())
+	}
+
+	// 4. POST /v1/sandboxes/suspend patches OperatingMode to Suspended.
+	suspReq := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/suspend", bytes.NewBufferString(fmt.Sprintf(`{"namespace":%q,"kennelName":"payments-api"}`, aliceNS)))
+	suspReq.Header.Set("Authorization", "Bearer alice-tok")
+	suspRec := httptest.NewRecorder()
+	h.ServeHTTP(suspRec, suspReq)
+	if suspRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/sandboxes/suspend = %d (%s), want 200", suspRec.Code, suspRec.Body.String())
+	}
+
+	// 5. DELETE /v1/sandboxes/{name} deletes owned Kennel.
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/payments-api", nil)
+	delReq.Header.Set("Authorization", "Bearer alice-tok")
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/sandboxes/payments-api = %d (%s), want 200", delRec.Code, delRec.Body.String())
+	}
+}
+
+type stubChatStreamer struct {
+	fn func(ctx context.Context, req controlplane.ChatStreamRequest, onChunk func(string) error) error
+}
+
+func (s *stubChatStreamer) Stream(ctx context.Context, req controlplane.ChatStreamRequest, onChunk func(string) error) error {
+	return s.fn(ctx, req, onChunk)
+}
+
+type stubSecretsWriter struct {
+	lastPath    string
+	lastPayload map[string]string
+	err         error
+}
+
+func (s *stubSecretsWriter) WriteMCPCredentials(_ context.Context, backendPath string, payload map[string]string) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.lastPath = backendPath
+	s.lastPayload = make(map[string]string, len(payload))
+	for k, v := range payload {
+		s.lastPayload[k] = v
+	}
+	return nil
+}
+
+func findResponseCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestBFFSessionAuthAndCSRF_EndToEnd(t *testing.T) {
+	alice := controlplane.Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "core", DisplayName: "Alice"}
+	const (
+		clientID     = "agentfarm-ui"
+		clientSecret = "oidc-client-secret-value"
+		redirectURL  = "http://127.0.0.1:8080/auth/callback"
+		idToken      = "oidc-id-token-alice"
+	)
+
+	var (
+		idpSrv            *httptest.Server
+		recordedChallenge string
+	)
+	idpMux := http.NewServeMux()
+	idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":                 idpSrv.URL,
+			"authorization_endpoint": idpSrv.URL + "/authorize",
+			"token_endpoint":         idpSrv.URL + "/token",
+		})
+	})
+	idpMux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		sum := sha256.Sum256([]byte(r.FormValue("code_verifier")))
+		if base64.RawURLEncoding.EncodeToString(sum[:]) != recordedChallenge {
+			http.Error(w, "pkce mismatch", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("client_secret") != clientSecret {
+			http.Error(w, "bad secret", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token":   idToken,
+			"token_type": "Bearer",
+		})
+	})
+	idpSrv = httptest.NewServer(idpMux)
+	defer idpSrv.Close()
+
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		idToken: alice,
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+
+	now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+	secret := bytes.Repeat([]byte("k"), 32)
+	sessions, err := controlplane.NewSessionManager(secret, 15*time.Minute, true)
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	sessions.Now = func() time.Time { return now }
+
+	bff, err := controlplane.NewBFFHandler(controlplane.BFFConfig{
+		Issuer:            idpSrv.URL,
+		ClientID:          clientID,
+		ClientSecret:      clientSecret,
+		RedirectURL:       redirectURL,
+		Sessions:          sessions,
+		Verifier:          auth,
+		HTTPClient:        idpSrv.Client(),
+		AllowInsecureHTTP: true,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewBFFHandler: %v", err)
+	}
+
+	svc := newTestControlPlaneService(t)
+	h := NewHandlerWithOptions(svc, auth, HandlerOptions{
+		Sessions:   sessions,
+		BFFHandler: bff,
+	})
+
+	// 1. GET /auth/login redirects to mock IdP with PKCE S256.
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login?returnTo=/sandboxes", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("GET /auth/login = %d, want 302", loginRec.Code)
+	}
+	loc, err := url.Parse(loginRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse login Location: %v", err)
+	}
+	state := loc.Query().Get("state")
+	recordedChallenge = loc.Query().Get("code_challenge")
+	stateCookie := findResponseCookie(loginRec.Result().Cookies(), controlplane.StateCookieName)
+	if state == "" || recordedChallenge == "" || stateCookie == nil {
+		t.Fatalf("missing OIDC login state/challenge/cookie")
+	}
+
+	// 2. GET /auth/callback exchanges code and issues HttpOnly session + CSRF cookies.
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-abc&state="+url.QueryEscape(state), nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/sandboxes" {
+		t.Fatalf("GET /auth/callback = %d Location=%q, want 302 /sandboxes (body=%s)", cbRec.Code, cbRec.Header().Get("Location"), cbRec.Body.String())
+	}
+	sessCookie := findResponseCookie(cbRec.Result().Cookies(), controlplane.SessionCookieName)
+	csrfCookie := findResponseCookie(cbRec.Result().Cookies(), controlplane.CSRFCookieName)
+	if sessCookie == nil || csrfCookie == nil {
+		t.Fatalf("expected session + csrf cookies, got %+v", cbRec.Result().Cookies())
+	}
+
+	// 3. GET /v1/sandboxes succeeds with session cookie (no CSRF needed for GET).
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+	listReq.AddCookie(sessCookie)
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/sandboxes with session cookie = %d (%s), want 200", listRec.Code, listRec.Body.String())
+	}
+
+	// 4. POST /v1/sandboxes without CSRF header returns 403.
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/sandboxes", bytes.NewBufferString(`{"profile":"go","name":"box-cookie"}`))
+	noCSRFReq.Host = "127.0.0.1:8080"
+	noCSRFReq.AddCookie(sessCookie)
+	noCSRFReq.AddCookie(csrfCookie)
+	noCSRFRec := httptest.NewRecorder()
+	h.ServeHTTP(noCSRFRec, noCSRFReq)
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /v1/sandboxes without CSRF = %d, want 403", noCSRFRec.Code)
+	}
+
+	// 5. POST /v1/sandboxes with valid CSRF header + cookie + same-origin Origin returns 200.
+	okPostReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/sandboxes", bytes.NewBufferString(`{"profile":"go","name":"box-cookie"}`))
+	okPostReq.Host = "127.0.0.1:8080"
+	okPostReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	okPostReq.Header.Set(controlplane.CSRFHeaderName, csrfCookie.Value)
+	okPostReq.AddCookie(sessCookie)
+	okPostReq.AddCookie(csrfCookie)
+	okPostRec := httptest.NewRecorder()
+	h.ServeHTTP(okPostRec, okPostReq)
+	if okPostRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/sandboxes with valid CSRF = %d (%s), want 200", okPostRec.Code, okPostRec.Body.String())
+	}
+
+	// 6. POST /v1/sandboxes with cross-origin Origin returns 403.
+	crossReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/sandboxes", bytes.NewBufferString(`{"profile":"go","name":"box-evil"}`))
+	crossReq.Host = "127.0.0.1:8080"
+	crossReq.Header.Set("Origin", "https://evil.example.com")
+	crossReq.Header.Set(controlplane.CSRFHeaderName, csrfCookie.Value)
+	crossReq.AddCookie(sessCookie)
+	crossReq.AddCookie(csrfCookie)
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /v1/sandboxes cross-origin = %d, want 403", crossRec.Code)
+	}
+
+	// 7. Invalid Bearer header fails closed (401) even when valid session cookie is present.
+	badAuthReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+	badAuthReq.Header.Set("Authorization", "Bearer invalid-token")
+	badAuthReq.AddCookie(sessCookie)
+	badAuthRec := httptest.NewRecorder()
+	h.ServeHTTP(badAuthRec, badAuthReq)
+	if badAuthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/sandboxes invalid bearer + valid cookie = %d, want 401", badAuthRec.Code)
+	}
+
+	// 8. Expired session returns 401.
+	sessions.Now = func() time.Time { return now.Add(16 * time.Minute) }
+	expReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+	expReq.AddCookie(sessCookie)
+	expRec := httptest.NewRecorder()
+	h.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/sandboxes expired session = %d, want 401", expRec.Code)
+	}
+
+	// 9. POST /auth/logout clears session cookies.
+	sessions.Now = func() time.Time { return now }
+	logoutReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/auth/logout", nil)
+	logoutReq.Host = "127.0.0.1:8080"
+	logoutReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	logoutReq.Header.Set(controlplane.CSRFHeaderName, csrfCookie.Value)
+	logoutReq.AddCookie(sessCookie)
+	logoutReq.AddCookie(csrfCookie)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("POST /auth/logout = %d (%s), want 200", logoutRec.Code, logoutRec.Body.String())
+	}
+	if cleared := findResponseCookie(logoutRec.Result().Cookies(), controlplane.SessionCookieName); cleared == nil || cleared.MaxAge != -1 {
+		t.Fatalf("logout did not clear session cookie: %+v", cleared)
+	}
+}
+
+func TestStep2HTTPWiring_UsersProfilesDryRunKeysChatAndCredentials(t *testing.T) {
+	alice := controlplane.Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "core", DisplayName: "Alice"}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	gvisor := "gvisor"
+	runc := "runc"
+
+	readyKennel := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev-box", Namespace: aliceNS, UID: "uid-dev-box"},
+		Spec: agentfarmv1alpha1.KennelSpec{
+			Profile:       "terminal",
+			Owner:         alice.Subject,
+			OperatingMode: agentfarmv1alpha1.OperatingModeRunning,
+			Presets:       []string{"openui"},
+		},
+		Status: agentfarmv1alpha1.KennelStatus{Phase: agentfarmv1alpha1.KennelPhaseReady},
+	}
+	pendingKennel := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "booting-box", Namespace: aliceNS, UID: "uid-booting"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: alice.Subject},
+		Status:     agentfarmv1alpha1.KennelStatus{Phase: agentfarmv1alpha1.KennelPhasePending},
+	}
+	validTemplate := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "terminal",
+			Namespace:   controlplane.TemplateNamespace,
+			Annotations: map[string]string{"agentfarm.dev/description": "Terminal sandbox"},
+		},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{
+						RuntimeClassName: &gvisor,
+						Containers: []corev1.Container{{
+							Name:  "agent",
+							Ports: []corev1.ContainerPort{{ContainerPort: 7681}},
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("4"),
+									corev1.ResourceMemory: resource.MustParse("8Gi"),
+								},
+							},
+						}},
+					},
+				},
+			},
+		},
+	}
+	invalidTemplate := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "unsafe", Namespace: controlplane.TemplateNamespace},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{
+						RuntimeClassName: &runc,
+						Containers:       []corev1.Container{{Name: "agent"}},
+					},
+				},
+			},
+		},
+	}
+
+	convStore := controlplane.NewMemoryConversationStore()
+	secretsWriter := &stubSecretsWriter{}
+	svc := newTestControlPlaneService(t, readyKennel, pendingKennel, validTemplate, invalidTemplate)
+	svc.ConversationStore = convStore
+	svc.SecretsWriter = secretsWriter
+
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{"alice-tok": alice})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+	authz := &stubAuthorizer{}
+	h := NewHandlerWithOptions(svc, auth, HandlerOptions{Authorizer: authz})
+
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", "Bearer alice-tok")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /v1/users/me -> 404 before onboard, 200 after onboard.
+	if rec := doReq(http.MethodGet, "/v1/users/me", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /v1/users/me before onboard = %d, want 404", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/v1/users/onboard", ""); rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/users/onboard = %d, want 200", rec.Code)
+	}
+	meRec := doReq(http.MethodGet, "/v1/users/me", "")
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/users/me = %d (%s), want 200", meRec.Code, meRec.Body.String())
+	}
+	var meResp controlplane.GetUserResponse
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("decode GetUserResponse: %v", err)
+	}
+	if meResp.Subject != alice.Subject || meResp.Namespace != aliceNS {
+		t.Fatalf("unexpected GetUserResponse: %+v", meResp)
+	}
+
+	// 2. GET /v1/profiles returns only valid gvisor/kata SandboxTemplates.
+	profRec := doReq(http.MethodGet, "/v1/profiles", "")
+	if profRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/profiles = %d (%s), want 200", profRec.Code, profRec.Body.String())
+	}
+	var profResp struct {
+		Profiles []controlplane.ProfileSummary `json:"profiles"`
+	}
+	if err := json.Unmarshal(profRec.Body.Bytes(), &profResp); err != nil {
+		t.Fatalf("decode profiles: %v", err)
+	}
+	if len(profResp.Profiles) != 1 || profResp.Profiles[0].Name != "terminal" || profResp.Profiles[0].DefaultPort != 7681 {
+		t.Fatalf("unexpected profiles: %+v", profResp.Profiles)
+	}
+
+	// 3. GET/POST/DELETE /v1/keys.
+	listKeysRec := doReq(http.MethodGet, "/v1/keys", "")
+	if listKeysRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/keys = %d, want 200", listKeysRec.Code)
+	}
+	createKeyRec := doReq(http.MethodPost, "/v1/keys", `{"name":"zed-laptop"}`)
+	if createKeyRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/keys = %d (%s), want 200", createKeyRec.Code, createKeyRec.Body.String())
+	}
+	if createKeyRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST /v1/keys Cache-Control = %q, want no-store", createKeyRec.Header().Get("Cache-Control"))
+	}
+	var createdKey controlplane.CreateAPIKeyResult
+	if err := json.Unmarshal(createKeyRec.Body.Bytes(), &createdKey); err != nil {
+		t.Fatalf("decode CreateAPIKeyResult: %v", err)
+	}
+	if !strings.HasPrefix(createdKey.Secret, controlplane.APIKeyPrefix) || createdKey.Key.ID == "" {
+		t.Fatalf("unexpected CreateAPIKeyResult: %+v", createdKey)
+	}
+	listKeysRec = doReq(http.MethodGet, "/v1/keys", "")
+	if strings.Contains(listKeysRec.Body.String(), createdKey.Secret) {
+		t.Fatal("GET /v1/keys leaked plaintext API key secret")
+	}
+	delKeyRec := doReq(http.MethodDelete, "/v1/keys/"+createdKey.Key.ID, "")
+	if delKeyRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/keys/{id} = %d (%s), want 200", delKeyRec.Code, delKeyRec.Body.String())
+	}
+	if dupDel := doReq(http.MethodDelete, "/v1/keys/"+createdKey.Key.ID, ""); dupDel.Code != http.StatusNotFound {
+		t.Fatalf("second DELETE /v1/keys/{id} = %d, want 404", dupDel.Code)
+	}
+
+	// 4. POST /v1/sandboxes/{name}/chat SSE streaming + cancellation persistence invariant.
+	svc.ChatStreamer = &stubChatStreamer{
+		fn: func(_ context.Context, _ controlplane.ChatStreamRequest, onChunk func(string) error) error {
+			if err := onChunk("Hello "); err != nil {
+				return err
+			}
+			return onChunk("OpenUI!")
+		},
+	}
+	chatRec := doReq(http.MethodPost, "/v1/sandboxes/dev-box/chat", `{"message":"hi"}`)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/sandboxes/dev-box/chat = %d (%s), want 200", chatRec.Code, chatRec.Body.String())
+	}
+	if ct := chatRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("chat Content-Type = %q, want text/event-stream", ct)
+	}
+	if chatRec.Header().Get("Cache-Control") != "no-cache" || chatRec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected SSE headers: Cache-Control=%q X-Accel-Buffering=%q", chatRec.Header().Get("Cache-Control"), chatRec.Header().Get("X-Accel-Buffering"))
+	}
+	sseBody := chatRec.Body.String()
+	wantEvents := []string{
+		"event: chunk\ndata: {\"text\":\"Hello \"}\n\n",
+		"event: chunk\ndata: {\"text\":\"OpenUI!\"}\n\n",
+		"event: done\ndata: {\"done\":true}\n\n",
+	}
+	for _, ev := range wantEvents {
+		if !strings.Contains(sseBody, ev) {
+			t.Fatalf("SSE body missing %q\ngot:\n%s", ev, sseBody)
+		}
+	}
+	hist, err := convStore.History(context.Background(), string(readyKennel.UID))
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("expected 2 persisted turns after completed stream, got (%d, %v)", len(hist), err)
+	}
+
+	// Client cancel mid-stream must NOT persist a partial turn.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	svc.ChatStreamer = &stubChatStreamer{
+		fn: func(ctx context.Context, _ controlplane.ChatStreamRequest, onChunk func(string) error) error {
+			_ = onChunk("partial")
+			cancel()
+			return ctx.Err()
+		},
+	}
+	cancelReq := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/dev-box/chat", bytes.NewBufferString(`{"message":"cancel me"}`)).WithContext(cancelCtx)
+	cancelReq.Header.Set("Authorization", "Bearer alice-tok")
+	cancelRec := httptest.NewRecorder()
+	h.ServeHTTP(cancelRec, cancelReq)
+	histAfterCancel, _ := convStore.History(context.Background(), string(readyKennel.UID))
+	if len(histAfterCancel) != 2 {
+		t.Fatalf("cancelled chat turn was persisted: got %d turns, want 2", len(histAfterCancel))
+	}
+
+	// Mid-stream backend error emits SSE event: error and does not persist.
+	svc.ChatStreamer = &stubChatStreamer{
+		fn: func(_ context.Context, _ controlplane.ChatStreamRequest, onChunk func(string) error) error {
+			_ = onChunk("before-fail")
+			return errors.New("upstream gateway 502 secret-internal")
+		},
+	}
+	errChatRec := doReq(http.MethodPost, "/v1/sandboxes/dev-box/chat", `{"message":"boom"}`)
+	if !strings.Contains(errChatRec.Body.String(), "event: error\n") {
+		t.Fatalf("expected SSE error event on mid-stream failure, got: %s", errChatRec.Body.String())
+	}
+	if strings.Contains(errChatRec.Body.String(), "secret-internal") {
+		t.Fatalf("SSE error event leaked internal details: %s", errChatRec.Body.String())
+	}
+
+	// Non-Ready kennel returns 412 before starting SSE.
+	if rec := doReq(http.MethodPost, "/v1/sandboxes/booting-box/chat", `{"message":"hi"}`); rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("chat on Pending kennel = %d, want 412", rec.Code)
+	}
+
+	// 5. POST /v1/users/credentials & POST /v1/users/credentials/mcp.
+	credRec := doReq(http.MethodPost, "/v1/users/credentials", `{"projectID":"proj-123","credentialsJSON":{"type":"service_account","private_key":"super-secret-cred"}}`)
+	if credRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/users/credentials = %d (%s), want 200", credRec.Code, credRec.Body.String())
+	}
+	if strings.Contains(credRec.Body.String(), "super-secret-cred") {
+		t.Fatal("POST /v1/users/credentials echoed credential material")
+	}
+	var sec corev1.Secret
+	if err := svc.Client.Get(context.Background(), types.NamespacedName{Namespace: aliceNS, Name: controlplane.UserCredentialsSecretName}, &sec); err != nil {
+		t.Fatalf("expected user-credentials secret: %v", err)
+	}
+	if string(sec.Data[controlplane.UserCredentialsProjectIDKey]) != "proj-123" {
+		t.Fatalf("projectID = %q, want proj-123", string(sec.Data[controlplane.UserCredentialsProjectIDKey]))
+	}
+	// Also accepts stringified JSON object.
+	credStrRec := doReq(http.MethodPost, "/v1/users/credentials", `{"projectID":"proj-456","credentialsJSON":"{\"type\":\"authorized_user\"}"}`)
+	if credStrRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/users/credentials (stringified) = %d (%s), want 200", credStrRec.Code, credStrRec.Body.String())
+	}
+	if badCred := doReq(http.MethodPost, "/v1/users/credentials", `{"projectID":"proj-1","credentialsJSON":"not-json"}`); badCred.Code != http.StatusBadRequest {
+		t.Fatalf("invalid credentialsJSON = %d, want 400", badCred.Code)
+	}
+
+	mcpRec := doReq(http.MethodPost, "/v1/users/credentials/mcp", `{"credentials":{"GITHUB_TOKEN":"ghp_secret_value"}}`)
+	if mcpRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/users/credentials/mcp = %d (%s), want 200", mcpRec.Code, mcpRec.Body.String())
+	}
+	if strings.Contains(mcpRec.Body.String(), "ghp_secret_value") {
+		t.Fatal("POST /v1/users/credentials/mcp echoed MCP secret")
+	}
+	if !strings.HasPrefix(secretsWriter.lastPath, "teams/core/users/") || secretsWriter.lastPayload["GITHUB_TOKEN"] != "ghp_secret_value" {
+		t.Fatalf("unexpected SecretsWriter call: path=%q payload=%+v", secretsWriter.lastPath, secretsWriter.lastPayload)
+	}
+
+	// 6. DELETE /v1/sandboxes/{name}?dryRun=true previews without deleting and checks SAR "get".
+	authz.calls = nil
+	if badDry := doReq(http.MethodDelete, "/v1/sandboxes/dev-box?dryRun=maybe", ""); badDry.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE with invalid dryRun = %d, want 400", badDry.Code)
+	}
+	dryRec := doReq(http.MethodDelete, "/v1/sandboxes/dev-box?dryRun=true", "")
+	if dryRec.Code != http.StatusOK {
+		t.Fatalf("DELETE dryRun=true = %d (%s), want 200", dryRec.Code, dryRec.Body.String())
+	}
+	var dryResp controlplane.DeleteSandboxResponse
+	if err := json.Unmarshal(dryRec.Body.Bytes(), &dryResp); err != nil {
+		t.Fatalf("decode DeleteSandboxResponse: %v", err)
+	}
+	if dryResp.Status != "dry-run" || len(dryResp.ImpactedResources) < 4 {
+		t.Fatalf("unexpected dry-run response: %+v", dryResp)
+	}
+	if len(authz.calls) != 1 || authz.calls[0].attrs.Verb != "get" {
+		t.Fatalf("dryRun SAR verb = %+v, want get", authz.calls)
+	}
+	// Kennel still exists after dryRun.
+	var stillThere agentfarmv1alpha1.Kennel
+	if err := svc.Client.Get(context.Background(), types.NamespacedName{Namespace: aliceNS, Name: "dev-box"}, &stillThere); err != nil {
+		t.Fatalf("Kennel was deleted during dryRun=true: %v", err)
+	}
+
+	// Real DELETE checks SAR "delete" and removes the Kennel.
+	authz.calls = nil
+	realDelRec := doReq(http.MethodDelete, "/v1/sandboxes/dev-box", "")
+	if realDelRec.Code != http.StatusOK {
+		t.Fatalf("DELETE dev-box = %d (%s), want 200", realDelRec.Code, realDelRec.Body.String())
+	}
+	if len(authz.calls) != 1 || authz.calls[0].attrs.Verb != "delete" {
+		t.Fatalf("delete SAR verb = %+v, want delete", authz.calls)
+	}
+}
+
+func TestBuildBFF(t *testing.T) {
+	t.Run("disabled when no BFF flags set", func(t *testing.T) {
+		sessions, bff, err := buildBFF(bffOptions{}, nil)
+		if err != nil || sessions != nil || bff != nil {
+			t.Fatalf("buildBFF empty = (%v, %v, %v), want (nil, nil, nil)", sessions, bff, err)
+		}
+	})
+
+	t.Run("rejects partial configuration", func(t *testing.T) {
+		if _, _, err := buildBFF(bffOptions{clientID: "web"}, nil); err == nil {
+			t.Fatal("expected error for partial BFF options")
+		}
+	})
+
+	t.Run("builds session manager and BFFHandler with valid files", func(t *testing.T) {
+		var srv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 srv.URL,
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+			})
+		})
+		srv = httptest.NewServer(mux)
+		defer srv.Close()
+
+		dir := t.TempDir()
+		sessFile := filepath.Join(dir, "session.key")
+		secFile := filepath.Join(dir, "client.secret")
+		if err := os.WriteFile(sessFile, append(bytes.Repeat([]byte("s"), 32), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secFile, []byte("my-client-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+			"tok": {Subject: "okta|alice"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sessions, bff, err := buildBFF(bffOptions{
+			oktaIssuer:           srv.URL,
+			clientID:             "web-client",
+			clientSecretFile:     secFile,
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    true,
+			httpClient:           srv.Client(),
+		}, auth)
+		if err != nil || sessions == nil || bff == nil {
+			t.Fatalf("buildBFF valid = (%v, %v, %v), want non-nil without error", sessions, bff, err)
+		}
+	})
+
+	t.Run("wires allowInsecureCookies to AllowInsecureLoopbackRedirect with https issuer", func(t *testing.T) {
+		var tlsSrv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 tlsSrv.URL,
+				"authorization_endpoint": tlsSrv.URL + "/authorize",
+				"token_endpoint":         tlsSrv.URL + "/token",
+			})
+		})
+		tlsSrv = httptest.NewTLSServer(mux)
+		defer tlsSrv.Close()
+
+		dir := t.TempDir()
+		sessFile := filepath.Join(dir, "session.key")
+		if err := os.WriteFile(sessFile, bytes.Repeat([]byte("k"), 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+			"tok": {Subject: "okta|alice"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Loopback http:// redirect succeeds when allowInsecureCookies is true (even with allowInsecureHTTP=false).
+		sessions, bff, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth)
+		if err != nil || sessions == nil || bff == nil {
+			t.Fatalf("buildBFF loopback redirect with allowInsecureCookies=true = (%v, %v, %v), want success", sessions, bff, err)
+		}
+
+		// Non-loopback http:// redirect still fails even when allowInsecureCookies=true.
+		if _, _, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://example.com/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth); err == nil {
+			t.Fatal("expected error for non-loopback http:// redirect URL")
+		}
+
+		// Loopback http:// redirect fails when allowInsecureCookies=false and allowInsecureHTTP=false.
+		if _, _, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: false,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth); err == nil {
+			t.Fatal("expected error for loopback http:// redirect URL when allowInsecureCookies=false")
+		}
+	})
+}
+
+func TestBuildBFF_OktaSplitAudience(t *testing.T) {
+	const (
+		bffClientID = "okta-bff-web-client"
+		apiAudience = "api://default"
+		keyID       = "okta-test-key-1"
+	)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+
+	signJWT := func(claims map[string]any) string {
+		t.Helper()
+		headerJSON, err := json.Marshal(map[string]string{
+			"alg": "EdDSA",
+			"typ": "JWT",
+			"kid": keyID,
+		})
+		if err != nil {
+			t.Fatalf("marshal header: %v", err)
+		}
+		claimsJSON, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatalf("marshal claims: %v", err)
+		}
+		signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+		sig := ed25519.Sign(priv, []byte(signingInput))
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	runCase := func(t *testing.T, oktaGroupsClaim, idTokenGroupsKey string) {
+		t.Helper()
+		now := time.Now().UTC()
+		var (
+			srv         *httptest.Server
+			idToken     string
+			accessToken string
+		)
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 srv.URL,
+				"jwks_uri":               srv.URL + "/jwks",
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+			})
+		})
+		mux.HandleFunc("GET /jwks", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]string{{
+					"kty": "OKP",
+					"crv": "Ed25519",
+					"kid": keyID,
+					"use": "sig",
+					"alg": "EdDSA",
+					"x":   base64.RawURLEncoding.EncodeToString(pub),
+				}},
+			})
+		})
+		mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "code-split" {
+				http.Error(w, "invalid grant", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":     idToken,
+				"access_token": accessToken,
+				"token_type":   "Bearer",
+			})
+		})
+		srv = httptest.NewServer(mux)
+		defer srv.Close()
+
+		// id_token: aud == clientID, carries email/name/groups, NO cid.
+		idClaims := map[string]any{
+			"iss":            srv.URL,
+			"sub":            "okta|alice",
+			"aud":            bffClientID,
+			"iat":            now.Unix(),
+			"exp":            now.Add(15 * time.Minute).Unix(),
+			"email":          "alice@example.com",
+			"name":           "Alice Example",
+			idTokenGroupsKey: []string{"eng", "platform"},
+		}
+		idToken = signJWT(idClaims)
+
+		// access_token: aud == "api://default", carries cid, NO email/name.
+		accessToken = signJWT(map[string]any{
+			"iss": srv.URL,
+			"sub": "okta|alice",
+			"aud": apiAudience,
+			"cid": bffClientID,
+			"iat": now.Unix(),
+			"exp": now.Add(15 * time.Minute).Unix(),
+		})
+
+		dir := t.TempDir()
+		sessFile := filepath.Join(dir, "session.key")
+		secFile := filepath.Join(dir, "client.secret")
+		if err := os.WriteFile(sessFile, bytes.Repeat([]byte("k"), 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secFile, []byte("bff-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		apiAuth, err := internalauth.NewOktaAuthenticator(internalauth.OktaConfig{
+			Issuer:            srv.URL,
+			Audience:          apiAudience,
+			ClientID:          bffClientID,
+			GroupsClaim:       oktaGroupsClaim,
+			HTTPClient:        srv.Client(),
+			AllowInsecureHTTP: true,
+		})
+		if err != nil {
+			t.Fatalf("NewOktaAuthenticator: %v", err)
+		}
+
+		sessions, bff, err := buildBFF(bffOptions{
+			oktaIssuer:           srv.URL,
+			oktaGroupsClaim:      oktaGroupsClaim,
+			clientID:             bffClientID,
+			clientSecretFile:     secFile,
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    true,
+			httpClient:           srv.Client(),
+		}, apiAuth)
+		if err != nil {
+			t.Fatalf("buildBFF: %v", err)
+		}
+
+		svc := newTestControlPlaneService(t)
+		h := NewHandlerWithOptions(svc, apiAuth, HandlerOptions{
+			Sessions:   sessions,
+			BFFHandler: bff,
+		})
+
+		// 1. BFF login + callback verifies id_token and preserves email, name, and groups.
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login?returnTo=/sandboxes", nil))
+		if loginRec.Code != http.StatusFound {
+			t.Fatalf("GET /auth/login = %d, want 302", loginRec.Code)
+		}
+		loc, err := url.Parse(loginRec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse Location: %v", err)
+		}
+		stateCookie := findResponseCookie(loginRec.Result().Cookies(), controlplane.StateCookieName)
+		if stateCookie == nil {
+			t.Fatal("missing OIDC state cookie")
+		}
+
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=code-split&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.AddCookie(stateCookie)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusFound {
+			t.Fatalf("GET /auth/callback = %d (%s), want 302", cbRec.Code, cbRec.Body.String())
+		}
+		sessCookie := findResponseCookie(cbRec.Result().Cookies(), controlplane.SessionCookieName)
+		if sessCookie == nil {
+			t.Fatalf("expected session cookie, got %+v", cbRec.Result().Cookies())
+		}
+
+		meReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meReq.AddCookie(sessCookie)
+		meRec := httptest.NewRecorder()
+		h.ServeHTTP(meRec, meReq)
+		if meRec.Code != http.StatusOK {
+			t.Fatalf("GET /auth/me = %d (%s), want 200", meRec.Code, meRec.Body.String())
+		}
+		var meResp struct {
+			Authenticated bool                `json:"authenticated"`
+			Caller        controlplane.Caller `json:"caller"`
+		}
+		if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+			t.Fatalf("decode /auth/me: %v", err)
+		}
+		if !meResp.Authenticated ||
+			meResp.Caller.Subject != "okta|alice" ||
+			meResp.Caller.Email != "alice@example.com" ||
+			meResp.Caller.DisplayName != "Alice Example" ||
+			len(meResp.Caller.Groups) != 2 ||
+			meResp.Caller.Groups[0] != "eng" ||
+			meResp.Caller.Groups[1] != "platform" {
+			t.Fatalf("unexpected /auth/me response: %+v", meResp)
+		}
+
+		// 2. Bearer API request with access_token (aud == api://default, cid == clientID) succeeds.
+		atReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+		atReq.Header.Set("Authorization", "Bearer "+accessToken)
+		atRec := httptest.NewRecorder()
+		h.ServeHTTP(atRec, atReq)
+		if atRec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/sandboxes with access_token = %d (%s), want 200", atRec.Code, atRec.Body.String())
+		}
+
+		// 3. Bearer API request with id_token (aud == clientID, no cid) is rejected with 401.
+		idReq := httptest.NewRequest(http.MethodGet, "/v1/sandboxes", nil)
+		idReq.Header.Set("Authorization", "Bearer "+idToken)
+		idRec := httptest.NewRecorder()
+		h.ServeHTTP(idRec, idReq)
+		if idRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET /v1/sandboxes with id_token = %d (%s), want 401", idRec.Code, idRec.Body.String())
+		}
+
+		// 4. GET /auth/me with Bearer access_token succeeds using the API verifier.
+		meATReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meATReq.Header.Set("Authorization", "Bearer "+accessToken)
+		meATRec := httptest.NewRecorder()
+		h.ServeHTTP(meATRec, meATReq)
+		if meATRec.Code != http.StatusOK {
+			t.Fatalf("GET /auth/me with access_token = %d (%s), want 200", meATRec.Code, meATRec.Body.String())
+		}
+		var meATResp struct {
+			Authenticated bool                `json:"authenticated"`
+			Caller        controlplane.Caller `json:"caller"`
+		}
+		if err := json.Unmarshal(meATRec.Body.Bytes(), &meATResp); err != nil {
+			t.Fatalf("decode /auth/me (access_token): %v", err)
+		}
+		if !meATResp.Authenticated ||
+			meATResp.Caller.Subject != "okta|alice" ||
+			meATResp.Caller.Email != "" ||
+			meATResp.Caller.DisplayName != "" {
+			t.Fatalf("unexpected /auth/me (access_token) response: %+v", meATResp)
+		}
+
+		// 5. GET /auth/me with Bearer id_token is rejected with 401 (matches /v1/sandboxes).
+		meIDReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+		meIDReq.Header.Set("Authorization", "Bearer "+idToken)
+		meIDRec := httptest.NewRecorder()
+		h.ServeHTTP(meIDRec, meIDReq)
+		if meIDRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET /auth/me with id_token = %d (%s), want 401", meIDRec.Code, meIDRec.Body.String())
+		}
+	}
+
+	t.Run("default groups claim fallback", func(t *testing.T) {
+		runCase(t, "", "groups")
+	})
+
+	t.Run("custom okta groups claim", func(t *testing.T) {
+		runCase(t, "agentfarm_groups", "agentfarm_groups")
+	})
 }

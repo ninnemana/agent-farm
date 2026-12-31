@@ -566,7 +566,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenReadOnly() error = %v", err)
 		}
-		defer store.Close()
+		defer func() { _ = store.Close() }()
 
 		if got := store.db.Stats().MaxOpenConnections; got != DefaultMaxOpenConns {
 			t.Errorf("MaxOpenConnections = %d, want %d", got, DefaultMaxOpenConns)
@@ -595,7 +595,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenReadOnly() error = %v", err)
 		}
-		defer store.Close()
+		defer func() { _ = store.Close() }()
 
 		_, err = store.Resolve(context.Background(), []string{"p1"})
 		if err == nil {
@@ -619,7 +619,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenReadOnly() error = %v", err)
 		}
-		defer store.Close()
+		defer func() { _ = store.Close() }()
 
 		_, err = store.Resolve(context.Background(), []string{"p1"})
 		if err == nil {
@@ -638,7 +638,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenReadOnly() error = %v", err)
 		}
-		defer plusStore.Close()
+		defer func() { _ = plusStore.Close() }()
 
 		_, err = plusStore.Resolve(context.Background(), []string{"p1"})
 		if err == nil {
@@ -663,7 +663,7 @@ func TestOpenReadOnlyAndQueryErrorRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewPostgresStore: %v", err)
 		}
-		defer store.Close()
+		defer func() { _ = store.Close() }()
 
 		_, err = store.Resolve(context.Background(), []string{"p1"})
 		if err == nil {

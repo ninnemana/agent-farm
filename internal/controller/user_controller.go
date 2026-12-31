@@ -308,7 +308,7 @@ func (r *UserReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.CiliumEgress != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(ciliumPolicyGVK.GroupKind(), ciliumPolicyGVK.Version); err != nil {
-			return fmt.Errorf("Cilium egress requires the namespaced CiliumNetworkPolicy v2 API: %w", err)
+			return fmt.Errorf("cilium egress requires the namespaced CiliumNetworkPolicy v2 API: %w", err)
 		}
 		builder.Owns(ciliumPolicyObject(""))
 	}

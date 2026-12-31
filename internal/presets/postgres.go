@@ -150,7 +150,7 @@ func (s *PostgresStore) Resolve(ctx context.Context, ids []string) (map[string]s
 	if err != nil {
 		return nil, sanitizeError("query presets", err, s.secrets)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	byID := make(map[string]presetRow, len(uniqueIDs))
 	for rows.Next() {

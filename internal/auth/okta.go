@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -283,7 +282,7 @@ func fetchBoundedJSON(ctx context.Context, client *http.Client, targetURL string
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -540,14 +539,11 @@ func parseJWKPublicKey(k jwkKey) (any, bool) {
 		uncompressed[0] = 0x04
 		copy(uncompressed[1:33], xBytes)
 		copy(uncompressed[33:65], yBytes)
-		if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+		if err != nil {
 			return nil, false
 		}
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(xBytes),
-			Y:     new(big.Int).SetBytes(yBytes),
-		}, true
+		return pub, true
 
 	case "OKP":
 		if k.Crv != "Ed25519" {

@@ -10,6 +10,18 @@ service ControlPlaneService {
   rpc MintToken(MintTokenRequest) returns (MintTokenResponse);
   rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
   rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+
+  // Additive v1 UI & lifecycle RPCs.
+  rpc OnboardUser(OnboardUserRequest) returns (OnboardUserResponse);
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+  rpc GetSandbox(GetSandboxRequest) returns (GetSandboxResponse);
+  rpc SuspendSandbox(SuspendSandboxRequest) returns (SuspendSandboxResponse);
+  rpc DeleteSandbox(DeleteSandboxRequest) returns (DeleteSandboxResponse);
+  rpc ListProfiles(ListProfilesRequest) returns (ListProfilesResponse);
+  rpc ListApiKeys(ListApiKeysRequest) returns (ListApiKeysResponse);
+  rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
+  rpc DeleteApiKey(DeleteApiKeyRequest) returns (DeleteApiKeyResponse);
 }
 
 message MintTokenRequest {
@@ -24,6 +36,7 @@ message MintTokenResponse {
   // Scoped-Token v2 wire format: v2.<kid>.<payload>.<signature>.
   string token = 1;
   int64 expires_at_unix = 2;
+  string browser_url = 3;
 }
 
 message CreateSandboxRequest {
@@ -33,12 +46,21 @@ message CreateSandboxRequest {
   string git_ref = 4;
   repeated string mcp_server_names = 5;
   repeated string presets = 6;
+  string display_name = 7;
+  string request_id = 8;
+  string failed_pod_policy = 9;
+  string deletion_policy = 10;
+  string shutdown_time_rfc3339 = 11;
 }
 
 message CreateSandboxResponse {
   string namespace = 1;
   string kennel_name = 2;
   string token = 3;
+  int64 expires_at_unix = 4;
+  string phase = 5;
+  string api_url = 6;
+  string browser_url = 7;
 }
 
 message ResumeSandboxRequest {
@@ -48,4 +70,136 @@ message ResumeSandboxRequest {
 
 message ResumeSandboxResponse {
   string token = 1;
+  int64 expires_at_unix = 2;
+  string browser_url = 3;
+}
+
+message OnboardUserRequest {}
+
+message OnboardUserResponse {
+  string name = 1;
+  string namespace = 2;
+  string subject = 3;
+  string email = 4;
+  string team = 5;
+  string display_name = 6;
+}
+
+message GetUserRequest {}
+
+message GetUserResponse {
+  string name = 1;
+  string namespace = 2;
+  string subject = 3;
+  string email = 4;
+  string team = 5;
+  string display_name = 6;
+  repeated Condition conditions = 7;
+}
+
+message Condition {
+  string type = 1;
+  string status = 2;
+  string reason = 3;
+  string message = 4;
+  string last_transition_time_rfc3339 = 5;
+  int64 observed_generation = 6;
+}
+
+message SandboxSummary {
+  string name = 1;
+  string namespace = 2;
+  string profile = 3;
+  string owner = 4;
+  string display_name = 5;
+  string repo_url = 6;
+  string git_ref = 7;
+  string operating_mode = 8;
+  string phase = 9;
+  string api_url = 10;
+  string gateway_key_ref = 11;
+  string expires_at_rfc3339 = 12;
+  string deletion_timestamp_rfc3339 = 13;
+  int64 generation = 14;
+  repeated Condition conditions = 15;
+}
+
+message ListSandboxesRequest {}
+
+message ListSandboxesResponse {
+  repeated SandboxSummary sandboxes = 1;
+}
+
+message GetSandboxRequest {
+  string namespace = 1;
+  string kennel_name = 2;
+}
+
+message GetSandboxResponse {
+  SandboxSummary sandbox = 1;
+}
+
+message SuspendSandboxRequest {
+  string namespace = 1;
+  string kennel_name = 2;
+}
+
+message SuspendSandboxResponse {
+  string status = 1;
+}
+
+message DeleteSandboxRequest {
+  string namespace = 1;
+  string kennel_name = 2;
+  bool dry_run = 3;
+}
+
+message DeleteSandboxResponse {
+  string status = 1;
+  repeated string impacted_resources = 2;
+}
+
+message ProfileSummary {
+  string name = 1;
+  string description = 2;
+  string default_cpu = 3;
+  string default_memory = 4;
+  int32 default_port = 5;
+}
+
+message ListProfilesRequest {}
+
+message ListProfilesResponse {
+  repeated ProfileSummary profiles = 1;
+}
+
+message ApiKeySummary {
+  string id = 1;
+  string name = 2;
+  string prefix = 3;
+  string created_at_rfc3339 = 4;
+  string last_used_rfc3339 = 5;
+}
+
+message ListApiKeysRequest {}
+
+message ListApiKeysResponse {
+  repeated ApiKeySummary keys = 1;
+}
+
+message CreateApiKeyRequest {
+  string name = 1;
+}
+
+message CreateApiKeyResponse {
+  ApiKeySummary key = 1;
+  string secret = 2;
+}
+
+message DeleteApiKeyRequest {
+  string id = 1;
+}
+
+message DeleteApiKeyResponse {
+  string status = 1;
 }

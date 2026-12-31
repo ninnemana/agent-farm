@@ -1,0 +1,298 @@
+import {
+  ControlPlaneApiError,
+  ControlPlaneClient,
+  DEFAULT_PROFILES,
+  INITIAL_SANDBOXES,
+  isOfflineFallbackError,
+  normalizeKennelPhase,
+  SessionExpiredError,
+  type ApiKeySummary,
+  type ProfileSummary,
+  type Sandbox,
+} from "@agent-farm/core";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+export const controlPlaneClient = new ControlPlaneClient();
+
+export const MAX_QUERY_RETRIES = 2;
+
+/**
+ * Bounded retry policy for TanStack Query v5:
+ * - Never retries 401 SessionExpiredError
+ * - Never retries offline/dev-server fallback errors
+ * - Never retries 4xx ControlPlaneApiError responses (client/authz/not-found errors)
+ * - Bounds retries for transient 5xx/unexpected errors to `maxRetries` (default 2)
+ */
+export function shouldRetryQuery(
+  failureCount: number,
+  err: unknown,
+  maxRetries: number = MAX_QUERY_RETRIES
+): boolean {
+  if (failureCount >= maxRetries) return false;
+  if (err instanceof SessionExpiredError) return false;
+  if (isOfflineFallbackError(err)) return false;
+  if (err instanceof ControlPlaneApiError && err.status >= 400 && err.status < 500) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveSandboxesMode(state: {
+  sessionExpired: boolean;
+  dataMode?: "live" | "demo";
+  isError: boolean;
+  error: unknown;
+  failureReason: unknown;
+}): "live" | "demo" {
+  if (
+    state.sessionExpired ||
+    state.isError ||
+    state.error instanceof SessionExpiredError ||
+    state.error instanceof ControlPlaneApiError ||
+    state.failureReason instanceof SessionExpiredError ||
+    state.failureReason instanceof ControlPlaneApiError
+  ) {
+    return "live";
+  }
+  return state.dataMode ?? "demo";
+}
+
+export function selectVisibleSandboxes(params: {
+  mode: "live" | "demo";
+  data?: { mode: "live" | "demo"; items: Sandbox[] };
+  localOverrides: Sandbox[];
+}): Sandbox[] {
+  if (params.mode === "live" && params.data?.mode === "live") {
+    return params.data.items;
+  }
+  if (params.mode === "live") {
+    return [];
+  }
+  return params.localOverrides;
+}
+
+export async function fetchSandboxesForQuery(
+  client: Pick<ControlPlaneClient, "listSandboxes"> = controlPlaneClient
+): Promise<{ mode: "live" | "demo"; items: Sandbox[] }> {
+  try {
+    const res = await client.listSandboxes();
+    return { mode: "live", items: res.sandboxes };
+  } catch (err) {
+    if (err instanceof SessionExpiredError) {
+      throw err;
+    }
+    if (isOfflineFallbackError(err)) {
+      return { mode: "demo", items: INITIAL_SANDBOXES };
+    }
+    throw err;
+  }
+}
+
+export async function fetchProfilesForQuery(
+  client: Pick<ControlPlaneClient, "listProfiles"> = controlPlaneClient
+): Promise<ProfileSummary[]> {
+  try {
+    const res = await client.listProfiles();
+    const profiles = res.profiles ?? [];
+    return profiles.length > 0 ? profiles : DEFAULT_PROFILES;
+  } catch (err) {
+    if (err instanceof SessionExpiredError) throw err;
+    if (isOfflineFallbackError(err)) return DEFAULT_PROFILES;
+    throw err;
+  }
+}
+
+export async function fetchApiKeysForQuery(
+  client: Pick<ControlPlaneClient, "listApiKeys"> = controlPlaneClient
+): Promise<ApiKeySummary[]> {
+  const res = await client.listApiKeys();
+  return res.keys ?? [];
+}
+
+/**
+ * Queries live /v1/sandboxes from sandbox-controlplane when available,
+ * falling back cleanly to standalone demo fixtures ONLY on network/unreachable
+ * errors (or non-JSON dev-server responses).
+ *
+ * 401 SessionExpiredError and live non-offline API errors (e.g., 403/500) are
+ * NEVER swallowed into demo mode: they stay in live mode and surface errors cleanly.
+ *
+ * Adaptive polling per MASTER.md §6:
+ *  - 3s when any sandbox is Pending/Provisioning/Deleting
+ *  - 30s steady-state
+ *  - paused while tab is hidden (refetchIntervalInBackground: false)
+ */
+export function useSandboxesQuery(localOverrides: Sandbox[]) {
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  const query = useQuery({
+    queryKey: ["sandboxes"],
+    retry: shouldRetryQuery,
+    queryFn: () => fetchSandboxesForQuery(controlPlaneClient),
+    refetchIntervalInBackground: false,
+    refetchInterval: (q) => {
+      if (q.state.error instanceof SessionExpiredError) return false;
+      if (
+        q.state.error instanceof ControlPlaneApiError &&
+        q.state.error.status >= 400 &&
+        q.state.error.status < 500
+      ) {
+        return false;
+      }
+      const items = q.state.data?.items ?? [];
+      if (q.state.data?.mode !== "live") return false;
+      const hasInFlight = items.some((s) => {
+        const p = normalizeKennelPhase(s.rawPhase, s.deletionTimestamp);
+        return p === "provisioning" || p === "terminating";
+      });
+      return hasInFlight ? 3000 : 30000;
+    },
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      setSessionExpired(true);
+    } else if (query.isSuccess) {
+      setSessionExpired(false);
+    }
+  }, [query.error, query.isSuccess]);
+
+  const markSessionExpired = useCallback(() => setSessionExpired(true), []);
+  const clearSessionExpired = useCallback(() => setSessionExpired(false), []);
+
+  // Stay in live mode on session expiry or live non-offline API errors rather than
+  // masquerading as demo fixtures.
+  const mode = resolveSandboxesMode({
+    sessionExpired,
+    dataMode: query.data?.mode,
+    isError: query.isError,
+    error: query.error,
+    failureReason: query.failureReason,
+  });
+
+  const sandboxes = useMemo(
+    () =>
+      selectVisibleSandboxes({
+        mode,
+        data: query.data,
+        localOverrides,
+      }),
+    [mode, query.data, localOverrides]
+  );
+
+  const isStaleError = query.isError && !(query.error instanceof SessionExpiredError);
+
+  return {
+    sandboxes,
+    mode,
+    sessionExpired,
+    markSessionExpired,
+    clearSessionExpired,
+    isLoading: query.isLoading,
+    isStaleError,
+    error: isStaleError ? query.error : null,
+    refetch: query.refetch,
+  };
+}
+
+export function useProfilesQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["profiles"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchProfilesForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    profiles: enabled && query.data ? query.data : DEFAULT_PROFILES,
+    isLoading: enabled && query.isLoading,
+    error: query.error,
+  };
+}
+
+export function useApiKeysQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["api-keys"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchApiKeysForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    keys: query.data,
+    isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+export function retryAuthQueries(
+  queryClient: Pick<ReturnType<typeof useQueryClient>, "invalidateQueries">,
+  clearSessionExpired: () => void,
+  refetchSandboxes: () => Promise<unknown>
+): void {
+  clearSessionExpired();
+  void queryClient.invalidateQueries();
+  void refetchSandboxes();
+}
+
+export function useSandboxMutations(onSessionExpired?: () => void) {
+  const queryClient = useQueryClient();
+
+  const handleError = (err: unknown) => {
+    if (err instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  };
+
+  const invalidateSandboxes = () =>
+    queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
+
+  const suspendMutation = useMutation({
+    mutationFn: ({ namespace, kennelName }: { namespace: string; kennelName: string }) =>
+      controlPlaneClient.suspendSandbox(namespace, kennelName),
+    onSuccess: () => void invalidateSandboxes(),
+    onError: handleError,
+  });
+
+  const resumeMutation = useMutation({
+    mutationFn: ({ namespace, kennelName }: { namespace: string; kennelName: string }) =>
+      controlPlaneClient.resumeSandbox(namespace, kennelName),
+    onSuccess: () => void invalidateSandboxes(),
+    onError: handleError,
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: ({ namespace, kennelName }: { namespace: string; kennelName: string }) =>
+      controlPlaneClient.deleteSandbox(namespace, kennelName, { dryRun: false }),
+    onSuccess: () => void invalidateSandboxes(),
+    onError: handleError,
+  });
+
+  return {
+    suspendMutation,
+    resumeMutation,
+    deleteMutation,
+    invalidateSandboxes,
+  };
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@agent-farm/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/router.test.ts src/hooks/useControlPlane.test.ts"
+  },
+  "dependencies": {
+    "@agent-farm/core": "*",
+    "@agent-farm/openui-lib": "*",
+    "@agent-farm/tokens": "*",
+    "@fontsource-variable/ibm-plex-sans": "^6.0.2",
+    "@fontsource-variable/jetbrains-mono": "^6.0.2",
+    "@openuidev/react-lang": "^1.4.3",
+    "@tanstack/react-query": "^5.109.0",
+    "@tanstack/react-table": "^9.3.8",
+    "lucide-react": "^1.97.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

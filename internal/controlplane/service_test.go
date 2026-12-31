@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -497,5 +498,256 @@ func TestService_TerminatingUserPatchNotFoundAndImpersonation(t *testing.T) {
 	}
 	if _, err := svcForbidden.CreateSandbox(ctx, carol, CreateSandboxRequest{Profile: "go", Name: "denied-box"}); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("CreateSandbox Forbidden err = %v, want ErrPermissionDenied", err)
+	}
+}
+
+func TestService_GetUser(t *testing.T) {
+	ctx := context.Background()
+	alice := Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "platform", DisplayName: "Alice"}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	now := metav1.NewTime(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+
+	user := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: aliceNS},
+		Spec: agentfarmv1alpha1.UserSpec{
+			Subject:     alice.Subject,
+			Email:       alice.Email,
+			Team:        alice.Team,
+			DisplayName: alice.DisplayName,
+		},
+		Status: agentfarmv1alpha1.UserStatus{
+			Namespace: aliceNS,
+			Conditions: []metav1.Condition{
+				{
+					Type:               "Ready",
+					Status:             metav1.ConditionTrue,
+					Reason:             "UserReady",
+					Message:            "Namespace and RBAC reconciled",
+					LastTransitionTime: now,
+					ObservedGeneration: 2,
+				},
+			},
+		},
+	}
+
+	svc, _, _ := newTestService(t, user)
+
+	if _, err := svc.GetUser(ctx, Caller{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("empty subject err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := svc.GetUser(ctx, Caller{Subject: "okta|missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing user err = %v, want ErrNotFound", err)
+	}
+
+	got, err := svc.GetUser(ctx, alice)
+	if err != nil {
+		t.Fatalf("GetUser failed: %v", err)
+	}
+	if got.Name != aliceNS || got.Namespace != aliceNS || got.Subject != alice.Subject || got.Email != alice.Email || got.Team != "platform" || got.DisplayName != "Alice" {
+		t.Fatalf("unexpected GetUserResponse: %+v", got)
+	}
+	if len(got.Conditions) != 1 || got.Conditions[0].Type != "Ready" || got.Conditions[0].Status != "True" || got.Conditions[0].ObservedGeneration != 2 {
+		t.Fatalf("unexpected GetUser conditions: %+v", got.Conditions)
+	}
+}
+
+func TestService_CreateSandbox_ExpandedFieldsAndBrowserURL(t *testing.T) {
+	svc, cl, _ := newTestService(t)
+	svc.RouterBaseURL = "https://router.agentfarm.local/"
+	ctx := context.Background()
+	alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+
+	// Validation checks on new fields.
+	for _, tc := range []struct {
+		name string
+		req  CreateSandboxRequest
+	}{
+		{name: "bad failedPodPolicy", req: CreateSandboxRequest{Profile: "go", Name: "b1", FailedPodPolicy: "Invalid"}},
+		{name: "bad deletionPolicy", req: CreateSandboxRequest{Profile: "go", Name: "b1", DeletionPolicy: "Invalid"}},
+		{name: "bad shutdownTime", req: CreateSandboxRequest{Profile: "go", Name: "b1", ShutdownTime: "not-rfc3339"}},
+		{name: "reserved AGENTFARM_ env", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{Env: map[string]string{"AGENTFARM_TOKEN": "nope"}}}},
+		{name: "invalid env var name", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{Env: map[string]string{"1BAD": "nope"}}}},
+		{name: "port below range", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{Ports: []int32{0}}}},
+		{name: "port above range", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{Ports: []int32{70000}}}},
+		{name: "negative cpu", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{CPU: -1}}},
+		{name: "negative memory", req: CreateSandboxRequest{Profile: "go", Name: "b1", Overrides: &SandboxOverridesRequest{MemoryGi: -2}}},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if _, err := svc.CreateSandbox(ctx, alice, tc.req); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("err = %v, want ErrInvalidArgument", err)
+			}
+		})
+	}
+
+	shutdown := "2027-01-15T10:30:00Z"
+	resp, err := svc.CreateSandbox(ctx, alice, CreateSandboxRequest{
+		Profile:         "terminal",
+		Name:            "rich-box",
+		DisplayName:     "Payments API",
+		RequestID:       "req-123",
+		FailedPodPolicy: "Retain",
+		DeletionPolicy:  "Retain",
+		ShutdownTime:    shutdown,
+		Overrides: &SandboxOverridesRequest{
+			CPU:      2.5,
+			MemoryGi: 4,
+			Ports:    []int32{7681, 8080},
+			Env:      map[string]string{"LOG_LEVEL": "debug"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox expanded failed: %v", err)
+	}
+	wantBrowserURL := "https://router.agentfarm.local/sandbox/" + aliceNS + "/rich-box/"
+	if resp.BrowserURL != wantBrowserURL {
+		t.Fatalf("CreateSandbox BrowserURL = %q, want %q", resp.BrowserURL, wantBrowserURL)
+	}
+	if resp.Phase != string(agentfarmv1alpha1.KennelPhasePending) {
+		t.Fatalf("CreateSandbox Phase = %q, want Pending", resp.Phase)
+	}
+
+	var k agentfarmv1alpha1.Kennel
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: aliceNS, Name: "rich-box"}, &k); err != nil {
+		t.Fatalf("Get Kennel: %v", err)
+	}
+	if k.Spec.DisplayName != "Payments API" || k.Spec.RequestID != "req-123" {
+		t.Fatalf("unexpected metadata spec fields: %+v", k.Spec)
+	}
+	if k.Spec.FailedPodPolicy != agentfarmv1alpha1.FailedPodPolicyRetain || k.Spec.DeletionPolicy != agentfarmv1alpha1.DeletionPolicyRetain {
+		t.Fatalf("unexpected policies: failed=%q deletion=%q", k.Spec.FailedPodPolicy, k.Spec.DeletionPolicy)
+	}
+	if k.Spec.ShutdownTime == nil || k.Spec.ShutdownTime.UTC().Format(time.RFC3339) != shutdown {
+		t.Fatalf("unexpected ShutdownTime: %v", k.Spec.ShutdownTime)
+	}
+	if k.Spec.Overrides.Env["LOG_LEVEL"] != "debug" || len(k.Spec.Overrides.Ports) != 2 || k.Spec.Overrides.Ports[1] != 8080 {
+		t.Fatalf("unexpected overrides env/ports: %+v", k.Spec.Overrides)
+	}
+	if k.Spec.Overrides.Resources == nil {
+		t.Fatal("expected Overrides.Resources populated")
+	}
+	cpuQty := k.Spec.Overrides.Resources.Limits[corev1.ResourceCPU]
+	memQty := k.Spec.Overrides.Resources.Limits[corev1.ResourceMemory]
+	if cpuQty.MilliValue() != 2500 {
+		t.Fatalf("CPU limit milli = %d, want 2500", cpuQty.MilliValue())
+	}
+	if memQty.Value() != 4*(1<<30) {
+		t.Fatalf("Memory limit bytes = %d, want %d", memQty.Value(), 4*(1<<30))
+	}
+
+	// ResumeSandbox and sandbox-scoped MintToken include BrowserURL; route-scoped MintToken does NOT.
+	resumeResp, err := svc.ResumeSandbox(ctx, alice, ResumeSandboxRequest{Namespace: aliceNS, KennelName: "rich-box"})
+	if err != nil {
+		t.Fatalf("ResumeSandbox failed: %v", err)
+	}
+	if resumeResp.BrowserURL != wantBrowserURL {
+		t.Fatalf("ResumeSandbox BrowserURL = %q, want %q", resumeResp.BrowserURL, wantBrowserURL)
+	}
+	mintSandboxResp, err := svc.MintToken(ctx, alice, MintTokenRequest{Namespace: aliceNS, KennelName: "rich-box"})
+	if err != nil {
+		t.Fatalf("MintToken sandbox failed: %v", err)
+	}
+	if mintSandboxResp.BrowserURL != wantBrowserURL {
+		t.Fatalf("MintToken sandbox BrowserURL = %q, want %q", mintSandboxResp.BrowserURL, wantBrowserURL)
+	}
+	mintRouteResp, err := svc.MintToken(ctx, alice, MintTokenRequest{Namespace: aliceNS, KennelName: "rich-box", Port: 8080, Method: http.MethodGet, Path: "/"})
+	if err != nil {
+		t.Fatalf("MintToken route failed: %v", err)
+	}
+	if mintRouteResp.BrowserURL != "" {
+		t.Fatalf("MintToken route BrowserURL = %q, want empty", mintRouteResp.BrowserURL)
+	}
+}
+
+func TestService_DeleteSandboxWithDryRun(t *testing.T) {
+	alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	aliceHash := strings.TrimPrefix(aliceNS, "u-")
+
+	full := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "full-box", Namespace: aliceNS, UID: "uid-full"},
+		Spec: agentfarmv1alpha1.KennelSpec{
+			Profile:     "terminal",
+			Owner:       alice.Subject,
+			Credentials: &agentfarmv1alpha1.CredentialsSpec{MCPServerNames: []string{"github"}},
+			Presets:     []string{"go-dev"},
+		},
+	}
+	minimal := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "min-box", Namespace: aliceNS, UID: "uid-min"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: alice.Subject},
+	}
+	foreign := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign-box", Namespace: aliceNS, UID: "uid-foreign"},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: "okta|other"},
+	}
+
+	svc, cl, _ := newTestService(t, full, minimal, foreign)
+	ctx := context.Background()
+
+	// Ownership & not found checks.
+	if _, err := svc.DeleteSandboxWithDryRun(ctx, alice, aliceNS, "foreign-box", true); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("foreign dryRun err = %v, want ErrPermissionDenied", err)
+	}
+	if _, err := svc.DeleteSandboxWithDryRun(ctx, alice, aliceNS, "missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing dryRun err = %v, want ErrNotFound", err)
+	}
+
+	// Dry-run on full kennel returns all 6 impacted resources and does NOT delete.
+	dryResp, err := svc.DeleteSandboxWithDryRun(ctx, alice, aliceNS, "full-box", true)
+	if err != nil {
+		t.Fatalf("dryRun failed: %v", err)
+	}
+	if dryResp.Status != "dry-run" {
+		t.Fatalf("Status = %q, want dry-run", dryResp.Status)
+	}
+	wantFull := []string{
+		"Kennel " + aliceNS + "/full-box",
+		"Sandbox " + aliceNS + "/full-box",
+		"Secret " + aliceNS + "/full-box-gateway-key",
+		"ConfigMap llm/" + aliceHash + "-full-box-gateway-key",
+		"ExternalSecret " + aliceNS + "/full-box-mcp",
+		"ConfigMap " + aliceNS + "/full-box-presets",
+	}
+	if len(dryResp.ImpactedResources) != len(wantFull) {
+		t.Fatalf("ImpactedResources = %v, want %v", dryResp.ImpactedResources, wantFull)
+	}
+	for i := range wantFull {
+		if dryResp.ImpactedResources[i] != wantFull[i] {
+			t.Fatalf("ImpactedResources[%d] = %q, want %q", i, dryResp.ImpactedResources[i], wantFull[i])
+		}
+	}
+	var stillThere agentfarmv1alpha1.Kennel
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: aliceNS, Name: "full-box"}, &stillThere); err != nil {
+		t.Fatalf("dryRun unexpectedly deleted kennel: %v", err)
+	}
+
+	// Dry-run on minimal kennel omits ExternalSecret and presets ConfigMap.
+	minDry, err := svc.DeleteSandboxWithDryRun(ctx, alice, aliceNS, "min-box", true)
+	if err != nil {
+		t.Fatalf("minimal dryRun failed: %v", err)
+	}
+	if len(minDry.ImpactedResources) != 4 {
+		t.Fatalf("minimal ImpactedResources = %v, want 4 items", minDry.ImpactedResources)
+	}
+
+	// Live delete deletes the Kennel and returns status=deleted with impacted resources.
+	delResp, err := svc.DeleteSandboxWithDryRun(ctx, alice, aliceNS, "full-box", false)
+	if err != nil {
+		t.Fatalf("live delete failed: %v", err)
+	}
+	if delResp.Status != "deleted" || len(delResp.ImpactedResources) != 6 {
+		t.Fatalf("unexpected live delete resp: %+v", delResp)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: aliceNS, Name: "full-box"}, &stillThere); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected kennel deleted, Get err = %v", err)
+	}
+
+	// Legacy DeleteSandbox delegates to DeleteSandboxWithDryRun(dryRun=false).
+	if err := svc.DeleteSandbox(ctx, alice, DeleteSandboxRequest{Namespace: aliceNS, KennelName: "min-box"}); err != nil {
+		t.Fatalf("legacy DeleteSandbox failed: %v", err)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: aliceNS, Name: "min-box"}, &stillThere); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected min-box deleted, Get err = %v", err)
 	}
 }
