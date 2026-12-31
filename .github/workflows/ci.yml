@@ -15,6 +15,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install, typecheck, test, and build Web UI
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run typecheck
+          npm --prefix ui run test
+          make ui
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -62,4 +76,5 @@ jobs:
       - name: Build Docker image
         run: |
           docker build -t agent-farm:ci .
+          docker build -f Dockerfile.controlplane -t sandbox-controlplane:ci .
         shell: bash

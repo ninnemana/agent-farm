@@ -39,19 +39,19 @@ func TestHandler_SPAFallbackAnd404Guards(t *testing.T) {
 		t.Fatalf("SPA fallback failed: status=%d", rec.Code)
 	}
 
-	// Unknown /v1/* path must return 404, not index.html.
-	req = httptest.NewRequest(http.MethodGet, "/v1/does-not-exist", nil)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("GET /v1/does-not-exist status = %d, want 404", rec.Code)
-	}
-
-	// Missing asset under /assets/* must return 404.
-	req = httptest.NewRequest(http.MethodGet, "/assets/missing.js", nil)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("GET /assets/missing.js status = %d, want 404", rec.Code)
+	// Unknown API, auth, metrics, well-known, and missing asset paths must return 404, not index.html.
+	for _, path := range []string{
+		"/v1/unknown",
+		"/auth/unknown",
+		"/metrics",
+		"/.well-known/openid-configuration",
+		"/assets/missing.js",
+	} {
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", path, rec.Code)
+		}
 	}
 }

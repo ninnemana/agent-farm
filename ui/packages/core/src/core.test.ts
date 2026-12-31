@@ -2,8 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildBrowserBootstrapUrl,
+  ControlPlaneClient,
   createSandboxSchema,
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER_NAME,
+  isOfflineFallbackError,
+  NonJsonResponseError,
   normalizeKennelPhase,
+  SessionExpiredError,
   tokenStore,
 } from "./index.ts";
 
@@ -90,4 +96,328 @@ test("InMemoryTokenStore expires stale tokens and formats browser bootstrap URL"
 
   tokenStore.set({ ...entry, expiresAtUnix: Math.floor(Date.now() / 1000) - 10 });
   assert.equal(tokenStore.get(entry.namespace, entry.sandboxId), undefined);
+});
+
+async function withMockEnv<T>(
+  fn: (calls: Array<{ url: string; init?: RequestInit }>) => Promise<T>,
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  cookie = ""
+): Promise<T> {
+  const origFetch = globalThis.fetch;
+  const origDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, init });
+    return handler(url, init);
+  }) as typeof fetch;
+
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { cookie },
+  });
+
+  try {
+    return await fn(calls);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origDocumentDescriptor) {
+      Object.defineProperty(globalThis, "document", origDocumentDescriptor);
+    } else {
+      delete (globalThis as { document?: unknown }).document;
+    }
+  }
+}
+
+test("ControlPlaneClient attaches X-AgentFarm-CSRF only on mutating methods", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async (calls) => {
+      await client.listApiKeys();
+      await client.createApiKey("Laptop");
+      await client.deleteApiKey("key-123");
+
+      const getHeaders = calls[0].init?.headers as Record<string, string>;
+      const postHeaders = calls[1].init?.headers as Record<string, string>;
+      const deleteHeaders = calls[2].init?.headers as Record<string, string>;
+
+      assert.equal(getHeaders[CSRF_HEADER_NAME], undefined);
+      assert.equal(postHeaders[CSRF_HEADER_NAME], "csrf-token-abc");
+      assert.equal(deleteHeaders[CSRF_HEADER_NAME], "csrf-token-abc");
+      assert.equal(calls[2].url, "/v1/keys/key-123");
+      assert.equal(calls[2].init?.method, "DELETE");
+    },
+    (url, init) => {
+      if (url === "/v1/keys" && init?.method === "GET") {
+        return new Response(JSON.stringify({ keys: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === "/v1/keys" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            key: { id: "key-123", name: "Laptop", prefix: "af_k_123456", createdAt: "2026-12-30T00:00:00Z" },
+            secret: "af_k_secret",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ status: "deleted" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    `other=1; ${CSRF_COOKIE_NAME}=csrf-token-abc`
+  );
+});
+
+test("ControlPlaneClient throws SessionExpiredError on 401 and never marks it offline", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async () => {
+      await assert.rejects(
+        () => client.listSandboxes(),
+        (err: unknown) => {
+          assert.ok(err instanceof SessionExpiredError);
+          assert.equal(err.status, 401);
+          assert.equal(isOfflineFallbackError(err), false);
+          return true;
+        }
+      );
+    },
+    () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
+  );
+
+  assert.equal(isOfflineFallbackError(new NonJsonResponseError(404, "not json")), true);
+  assert.equal(isOfflineFallbackError(new TypeError("Failed to fetch")), true);
+});
+
+test("ControlPlaneClient createSandbox sends additive fields and omits unknown fields", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async (calls) => {
+      const resp = await client.createSandbox({
+        name: "payments-api",
+        profile: "terminal",
+        displayName: "Payments API",
+        failedPodPolicy: "Retain",
+        deletionPolicy: "Retain",
+        operatingMode: "Running",
+        overrides: {
+          cpu: 2,
+          memoryGi: 4,
+          ports: [8080],
+          env: { IS_SANDBOX: "1" },
+          image: "ghcr.io/org/img@sha256:" + "a".repeat(64),
+        },
+      });
+      assert.equal(resp.kennelName, "payments-api");
+      assert.equal(resp.phase, "Pending");
+      assert.equal(resp.browserURL, "https://router.local/sandbox/u-1/payments-api/");
+
+      const body = JSON.parse(String(calls[0].init?.body)) as Record<string, unknown>;
+      assert.equal(body.displayName, "Payments API");
+      assert.equal(body.failedPodPolicy, "Retain");
+      assert.equal(body.deletionPolicy, "Retain");
+      assert.equal("operatingMode" in body, false);
+      assert.deepEqual(body.overrides, {
+        cpu: 2,
+        memoryGi: 4,
+        ports: [8080],
+        env: { IS_SANDBOX: "1" },
+      });
+    },
+    () =>
+      new Response(
+        JSON.stringify({
+          namespace: "u-1",
+          kennelName: "payments-api",
+          token: "v2.tok",
+          expiresAtUnix: 1900000000,
+          phase: "Pending",
+          apiURL: "https://api.local",
+          browserURL: "https://router.local/sandbox/u-1/payments-api/",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+  );
+});
+
+test("ControlPlaneClient deleteSandbox passes dryRun=true query param", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async (calls) => {
+      const res = await client.deleteSandbox("u-abc", "payments-api", { dryRun: true });
+      assert.equal(res.status, "dry-run");
+      assert.deepEqual(res.impactedResources, ["Kennel u-abc/payments-api", "Sandbox u-abc/payments-api"]);
+      assert.equal(calls[0].url, "/v1/sandboxes/payments-api?namespace=u-abc&dryRun=true");
+      assert.equal(calls[0].init?.method, "DELETE");
+    },
+    () =>
+      new Response(
+        JSON.stringify({
+          status: "dry-run",
+          impactedResources: ["Kennel u-abc/payments-api", "Sandbox u-abc/payments-api"],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+  );
+});
+
+test("ControlPlaneClient streamChat parses incremental SSE chunks, handles errors, 401, and abort", async () => {
+  const client = new ControlPlaneClient();
+  const enc = new TextEncoder();
+
+  // Happy path with split chunk boundaries
+  await withMockEnv(
+    async (calls) => {
+      const chunks: string[] = [];
+      await client.streamChat("payments-api", "hello", {
+        namespace: "u-1",
+        onChunk: (t) => chunks.push(t),
+      });
+      assert.deepEqual(chunks, ["Hello, ", "world!"]);
+      const headers = calls[0].init?.headers as Record<string, string>;
+      assert.equal(headers.Accept, "text/event-stream");
+      assert.equal(headers[CSRF_HEADER_NAME], "csrf-sse");
+    },
+    () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode('event: chunk\ndata: {"text":"Hello, '));
+          controller.enqueue(enc.encode('"}\n\nevent: chunk\ndata: {"text":"world!"}\n\n'));
+          controller.enqueue(enc.encode('event: done\ndata: {"done":true}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+    `${CSRF_COOKIE_NAME}=csrf-sse`
+  );
+
+  // Error frame
+  await withMockEnv(
+    async () => {
+      await assert.rejects(
+        () => client.streamChat("payments-api", "fail", { onChunk: () => {} }),
+        /boom/
+      );
+    },
+    () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode('event: error\ndata: {"error":"boom"}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+  );
+
+  // 401 SessionExpiredError
+  await withMockEnv(
+    async () => {
+      await assert.rejects(
+        () => client.streamChat("payments-api", "hi", { onChunk: () => {} }),
+        SessionExpiredError
+      );
+    },
+    () =>
+      new Response(JSON.stringify({ error: "session expired" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
+  );
+
+  // AbortSignal cancellation
+  await withMockEnv(
+    async () => {
+      const ac = new AbortController();
+      const chunks: string[] = [];
+      const promise = client.streamChat("payments-api", "long", {
+        signal: ac.signal,
+        onChunk: (t) => {
+          chunks.push(t);
+          ac.abort();
+        },
+      });
+      await assert.rejects(promise, (err: unknown) => (err as Error).name === "AbortError");
+      assert.deepEqual(chunks, ["part-1"]);
+    },
+    (_url, init) => {
+      const signal = init?.signal;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode('event: chunk\ndata: {"text":"part-1"}\n\n'));
+          if (signal) {
+            signal.addEventListener("abort", () => {
+              controller.error(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            });
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+  );
+});
+
+test("ControlPlaneClient listSandboxes maps backend SandboxSummary JSON", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async () => {
+      const res = await client.listSandboxes();
+      assert.equal(res.sandboxes.length, 1);
+      assert.equal(res.sandboxes[0].id, "payments-api");
+      assert.equal(res.sandboxes[0].ownerHandle, "alex");
+      assert.equal(res.sandboxes[0].rawPhase, "Ready");
+      assert.equal(res.sandboxes[0].repoDisplay, "org/payments@main");
+      assert.equal(res.sandboxes[0].observedGeneration, 2);
+      assert.equal(res.sandboxes[0].conditions[0].label, "Sandbox is ready");
+    },
+    () =>
+      new Response(
+        JSON.stringify({
+          sandboxes: [
+            {
+              name: "payments-api",
+              namespace: "u-abc",
+              profile: "terminal",
+              owner: "alex@company.com",
+              repoURL: "https://github.com/org/payments.git",
+              gitRef: "main",
+              operatingMode: "Running",
+              phase: "Ready",
+              gatewayKeyRef: "payments-api-gateway-key",
+              generation: 2,
+              conditions: [
+                {
+                  type: "Ready",
+                  status: "True",
+                  reason: "SandboxReady",
+                  message: "Sandbox is ready",
+                  lastTransitionTime: "2026-12-30T10:00:00Z",
+                  observedGeneration: 2,
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+  );
 });

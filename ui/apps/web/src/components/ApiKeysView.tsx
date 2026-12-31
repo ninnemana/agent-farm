@@ -1,28 +1,70 @@
-import { INITIAL_API_KEYS, type ApiKeySummary } from "@agent-farm/core";
+import {
+  INITIAL_API_KEYS,
+  SessionExpiredError,
+  type ApiKeySummary,
+} from "@agent-farm/core";
 import { AlertTriangle, Copy, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { controlPlaneClient, useApiKeysQuery } from "../hooks/useControlPlane.ts";
 
 interface ApiKeysViewProps {
+  dataMode?: "live" | "demo";
+  onSessionExpired?: () => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
 }
 
-export function ApiKeysView({ onNotify }: ApiKeysViewProps) {
-  const [keys, setKeys] = useState<ApiKeySummary[]>(INITIAL_API_KEYS);
+export function ApiKeysView({
+  dataMode = "demo",
+  onSessionExpired,
+  onNotify,
+}: ApiKeysViewProps) {
+  const [localKeys, setLocalKeys] = useState<ApiKeySummary[]>(INITIAL_API_KEYS);
+  const { keys: liveKeys, refetch: refetchKeys } = useApiKeysQuery(
+    dataMode === "live",
+    onSessionExpired
+  );
+  const keys = dataMode === "live" ? (liveKeys ?? []) : localKeys;
+
   const [newKeyName, setNewKeyName] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
+  const [isRevoking, setIsRevoking] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<{
     name: string;
     secret: string;
   } | null>(null);
   const [revokingKey, setRevokingKey] = useState<ApiKeySummary | null>(null);
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreating) return;
     const trimmed = newKeyName.trim();
     if (!trimmed) {
       onNotify("Enter a descriptive name for the API key", "error");
       return;
     }
+
+    if (dataMode === "live") {
+      setIsCreating(true);
+      try {
+        const res = await controlPlaneClient.createApiKey(trimmed);
+        setNewKeyName("");
+        setShowCreate(false);
+        setRevealedSecret({ name: res.key.name, secret: res.secret });
+        onNotify(`Created API key "${res.key.name}" (secret shown once)`);
+        void refetchKeys();
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          onSessionExpired?.();
+        } else {
+          onNotify(err instanceof Error ? err.message : "Failed to create API key", "error");
+        }
+      } finally {
+        setIsCreating(false);
+      }
+      return;
+    }
+
     const rand = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
     const secret = `af_k_${rand.slice(0, 28)}`;
     const entry: ApiKeySummary = {
@@ -32,11 +74,36 @@ export function ApiKeysView({ onNotify }: ApiKeysViewProps) {
       createdAt: "2026-12-30",
       lastUsed: "Never",
     };
-    setKeys((prev) => [entry, ...prev]);
+    setLocalKeys((prev) => [entry, ...prev]);
     setNewKeyName("");
     setShowCreate(false);
     setRevealedSecret({ name: entry.name, secret });
     onNotify(`Created API key "${entry.name}" (secret shown once)`);
+  };
+
+  const handleRevoke = async (target: ApiKeySummary) => {
+    if (isRevoking) return;
+    if (dataMode === "live") {
+      setIsRevoking(true);
+      try {
+        await controlPlaneClient.deleteApiKey(target.id);
+        onNotify(`Revoked API key "${target.name}"`);
+        setRevokingKey(null);
+        void refetchKeys();
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          onSessionExpired?.();
+        } else {
+          onNotify(err instanceof Error ? err.message : "Failed to revoke API key", "error");
+        }
+      } finally {
+        setIsRevoking(false);
+      }
+      return;
+    }
+    setLocalKeys((prev) => prev.filter((k) => k.id !== target.id));
+    onNotify(`Revoked API key "${target.name}"`);
+    setRevokingKey(null);
   };
 
   const copySecret = async (secret: string) => {
@@ -98,9 +165,10 @@ export function ApiKeysView({ onNotify }: ApiKeysViewProps) {
             </button>
             <button
               type="submit"
-              className="h-8 cursor-pointer rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary-hover"
+              disabled={isCreating}
+              className="h-8 cursor-pointer rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Generate Key
+              {isCreating ? "Generating…" : "Generate Key"}
             </button>
           </div>
         </form>
@@ -167,14 +235,11 @@ export function ApiKeysView({ onNotify }: ApiKeysViewProps) {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setKeys((prev) => prev.filter((k) => k.id !== revokingKey.id));
-                onNotify(`Revoked API key "${revokingKey.name}"`);
-                setRevokingKey(null);
-              }}
-              className="h-8 cursor-pointer rounded-md bg-destructive px-3 text-xs font-medium text-destructive-foreground hover:bg-destructive-hover"
+              disabled={isRevoking}
+              onClick={() => void handleRevoke(revokingKey)}
+              className="h-8 cursor-pointer rounded-md bg-destructive px-3 text-xs font-medium text-destructive-foreground hover:bg-destructive-hover disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Revoke Key
+              {isRevoking ? "Revoking…" : "Revoke Key"}
             </button>
           </div>
         </div>
@@ -209,7 +274,7 @@ export function ApiKeysView({ onNotify }: ApiKeysViewProps) {
                   </th>
                   <td className="px-3 py-2.5 font-mono text-[13px] text-muted-foreground">{k.prefix}</td>
                   <td className="px-3 py-2.5 font-mono text-xs tabular-nums text-muted-foreground">{k.createdAt}</td>
-                  <td className="px-3 py-2.5 text-xs tabular-nums text-muted-foreground">{k.lastUsed}</td>
+                  <td className="px-3 py-2.5 text-xs tabular-nums text-muted-foreground">{k.lastUsed || "Never"}</td>
                   <td className="px-3 py-2.5">
                     <button
                       type="button"

@@ -3,10 +3,12 @@ import {
   normalizeKennelPhase,
   SAMPLE_OPENUI_FOLLOWUP,
   SAMPLE_OPENUI_TEST_REPORT,
+  SessionExpiredError,
   type Sandbox,
 } from "@agent-farm/core";
 import { ArrowLeft, Send, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { controlPlaneClient } from "../hooks/useControlPlane.ts";
 import { OpenUIReply } from "./OpenUIReply.tsx";
 import { PhaseBadge } from "./PhaseBadge.tsx";
 
@@ -19,36 +21,54 @@ interface ChatMessage {
 
 interface SandboxChatProps {
   sandbox: Sandbox;
+  dataMode?: "live" | "demo";
+  onSessionExpired?: () => void;
   onBack: () => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
 }
 
-export function SandboxChat({ sandbox, onBack, onNotify }: SandboxChatProps) {
+export function SandboxChat({
+  sandbox,
+  dataMode = "demo",
+  onSessionExpired,
+  onBack,
+  onNotify,
+}: SandboxChatProps) {
   const phase = normalizeKennelPhase(sandbox.rawPhase, sandbox.deletionTimestamp);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: "m1",
-      role: "user",
-      content: "Run go test ./internal/controller/... and summarize any failures.",
-    },
-    {
-      id: "m2",
-      role: "assistant",
-      content: SAMPLE_OPENUI_TEST_REPORT,
-      isStreaming: false,
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() =>
+    dataMode === "live"
+      ? []
+      : [
+          {
+            id: "m1",
+            role: "user",
+            content: "Run go test ./internal/controller/... and summarize any failures.",
+          },
+          {
+            id: "m2",
+            role: "assistant",
+            content: SAMPLE_OPENUI_TEST_REPORT,
+            isStreaming: false,
+          },
+        ]
+  );
   const [draft, setDraft] = useState("");
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const streamTimerRef = useRef<number | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       if (streamTimerRef.current) window.clearInterval(streamTimerRef.current);
+      abortControllerRef.current?.abort();
     };
-  }, []);
+  }, [sandbox.id, sandbox.namespace]);
 
   const stopStream = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
     if (streamTimerRef.current) {
       window.clearInterval(streamTimerRef.current);
       streamTimerRef.current = null;
@@ -70,9 +90,6 @@ export function SandboxChat({ sandbox, onBack, onNotify }: SandboxChatProps) {
       content: trimmed,
     };
     const replyId = `a-${Date.now() + 1}`;
-    const fullReply = trimmed.toLowerCase().includes("diff")
-      ? "Plain-text fallback reply: git diff shows 14 insertions in internal/webhook/v1alpha1/kennel_webhook.go and 6 insertions in internal/controlplane/quota.go."
-      : SAMPLE_OPENUI_FOLLOWUP;
 
     setMessages((prev) => [
       ...prev,
@@ -81,6 +98,61 @@ export function SandboxChat({ sandbox, onBack, onNotify }: SandboxChatProps) {
     ]);
     setDraft("");
     setStreamingId(replyId);
+
+    if (dataMode === "live") {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      controlPlaneClient
+        .streamChat(sandbox.id, trimmed, {
+          namespace: sandbox.namespace,
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === replyId ? { ...m, content: m.content + chunk } : m
+              )
+            );
+          },
+        })
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.name === "AbortError") {
+            return;
+          }
+          if (err instanceof SessionExpiredError) {
+            onSessionExpired?.();
+            setDraft((cur) => cur || trimmed);
+            setMessages((prev) =>
+              prev.filter((m) => m.id !== userMsg.id && m.id !== replyId)
+            );
+            return;
+          }
+          onNotify(err instanceof Error ? err.message : "Chat stream failed", "error");
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === replyId && !m.content
+                ? { ...m, content: "Unable to complete response from sandbox chat.", isStreaming: false }
+                : m.id === replyId
+                  ? { ...m, isStreaming: false }
+                  : m
+            )
+          );
+        })
+        .finally(() => {
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          setMessages((prev) =>
+            prev.map((m) => (m.id === replyId ? { ...m, isStreaming: false } : m))
+          );
+          setStreamingId((cur) => (cur === replyId ? null : cur));
+        });
+      return;
+    }
+
+    const fullReply = trimmed.toLowerCase().includes("diff")
+      ? "Plain-text fallback reply: git diff shows 14 insertions in internal/webhook/v1alpha1/kennel_webhook.go and 6 insertions in internal/controlplane/quota.go."
+      : SAMPLE_OPENUI_FOLLOWUP;
 
     const lines = fullReply.split("\n");
     let idx = 0;

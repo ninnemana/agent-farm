@@ -3,11 +3,13 @@ import {
   FULL_USER_NAMESPACE,
   INITIAL_SANDBOXES,
   normalizeKennelPhase,
+  SessionExpiredError,
   type Sandbox,
   type VisualPhase,
 } from "@agent-farm/core";
 import {
   Activity,
+  AlertTriangle,
   Clock,
   KeyRound,
   Layers,
@@ -28,7 +30,7 @@ import { DeleteSandboxDialog } from "./components/DeleteSandboxDialog.tsx";
 import { PhaseBadge } from "./components/PhaseBadge.tsx";
 import type { ThemePreference } from "./components/SettingsView.tsx";
 import { WhyInspector } from "./components/WhyInspector.tsx";
-import { useSandboxesQuery } from "./hooks/useControlPlane.ts";
+import { useSandboxesQuery, useSandboxMutations } from "./hooks/useControlPlane.ts";
 import { parseRoute, routeToPath, type AppRoute } from "./router.ts";
 
 const CreateSandboxView = lazy(() =>
@@ -65,8 +67,23 @@ function ViewFallback() {
 
 export function App() {
   const [localSandboxes, setLocalSandboxes] = useState<Sandbox[]>(INITIAL_SANDBOXES);
-  const { sandboxes, mode: dataMode, isLoading } = useSandboxesQuery(localSandboxes);
+  const {
+    sandboxes,
+    mode: dataMode,
+    sessionExpired,
+    markSessionExpired,
+    clearSessionExpired,
+    isLoading,
+    refetch,
+  } = useSandboxesQuery(localSandboxes);
+  const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
+    useSandboxMutations(markSessionExpired);
   const setSandboxes = setLocalSandboxes;
+
+  const handleRetryAuth = useCallback(() => {
+    clearSessionExpired();
+    void refetch();
+  }, [clearSessionExpired, refetch]);
 
   const [route, setRoute] = useState<AppRoute>(() =>
     typeof window !== "undefined"
@@ -205,7 +222,26 @@ export function App() {
     (route.view === "chat" || route.view === "connect") &&
     Boolean(route.namespace && route.namespace !== FULL_USER_NAMESPACE);
 
-  const handleConfirmDelete = (target: Sandbox) => {
+  const handleConfirmDelete = async (target: Sandbox) => {
+    if (dataMode === "live") {
+      try {
+        await deleteMutation.mutateAsync({
+          namespace: target.namespace,
+          kennelName: target.id,
+        });
+        setDeletingSandbox(null);
+        setSelectedId(target.id);
+        notify(`Deletion started for ${target.id} (Terminating — finalizer holds quota slot up to 5m)`);
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          markSessionExpired();
+        } else {
+          notify(err instanceof Error ? err.message : `Failed to delete ${target.id}`, "error");
+        }
+      }
+      return;
+    }
+
     setSandboxes((prev) =>
       prev.map((s) =>
         s.id === target.id
@@ -239,7 +275,24 @@ export function App() {
     notify(`Deletion started for ${target.id} (Terminating — finalizer holds quota slot up to 5m)`);
   };
 
-  const handleResume = (target: Sandbox) => {
+  const handleResume = async (target: Sandbox) => {
+    if (dataMode === "live") {
+      try {
+        await resumeMutation.mutateAsync({
+          namespace: target.namespace,
+          kennelName: target.id,
+        });
+        notify(`Resumed ${target.id} (operatingMode patched to Running)`);
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          markSessionExpired();
+        } else {
+          notify(err instanceof Error ? err.message : `Failed to resume ${target.id}`, "error");
+        }
+      }
+      return;
+    }
+
     setSandboxes((prev) =>
       prev.map((s) =>
         s.id === target.id
@@ -267,7 +320,24 @@ export function App() {
     notify(`Resumed ${target.id} (operatingMode patched to Running)`);
   };
 
-  const handleSuspend = (target: Sandbox) => {
+  const handleSuspend = async (target: Sandbox) => {
+    if (dataMode === "live") {
+      try {
+        await suspendMutation.mutateAsync({
+          namespace: target.namespace,
+          kennelName: target.id,
+        });
+        notify(`Suspended ${target.id} (workspace retained)`);
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          markSessionExpired();
+        } else {
+          notify(err instanceof Error ? err.message : `Failed to suspend ${target.id}`, "error");
+        }
+      }
+      return;
+    }
+
     setSandboxes((prev) =>
       prev.map((s) =>
         s.id === target.id
@@ -320,8 +390,10 @@ export function App() {
       {deletingSandbox ? (
         <DeleteSandboxDialog
           sandbox={deletingSandbox}
+          dataMode={dataMode}
+          onSessionExpired={markSessionExpired}
           onCancel={() => setDeletingSandbox(null)}
-          onConfirm={handleConfirmDelete}
+          onConfirm={(target) => void handleConfirmDelete(target)}
         />
       ) : null}
 
@@ -406,6 +478,36 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {sessionExpired ? (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="sticky top-12 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-status-failed-border bg-status-failed-bg px-4 py-2.5 text-xs text-status-failed"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              Session Expired — sign in again to resume live control-plane requests. Unsaved form state is preserved.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRetryAuth}
+              className="inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+            >
+              Retry
+            </button>
+            <a
+              href="/auth/login"
+              className="inline-flex h-7 items-center rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary-hover"
+            >
+              Sign In
+            </a>
+          </div>
+        </div>
+      ) : null}
 
       <div className="flex flex-1 flex-col md:flex-row">
         {/* Desktop & Tablet Sidebar (hidden on <768px where 4-tab bottom bar takes over) */}
@@ -535,9 +637,15 @@ export function App() {
                 existingIds={sandboxes.map((s) => s.id)}
                 quotaUsed={sandboxes.length}
                 quotaLimit={5}
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
                 onCancel={() => navigate({ view: "sandboxes" })}
                 onCreated={(created) => {
-                  setSandboxes((prev) => [created, ...prev]);
+                  if (dataMode === "live") {
+                    void invalidateSandboxes();
+                  } else {
+                    setSandboxes((prev) => [created, ...prev]);
+                  }
                   setSelectedId(created.id);
                   navigate({ view: "sandboxes" });
                 }}
@@ -545,7 +653,10 @@ export function App() {
               />
             ) : route.view === "chat" && activeWorkspaceSandbox ? (
               <SandboxChat
+                key={`${dataMode}:${activeWorkspaceSandbox.namespace}/${activeWorkspaceSandbox.id}`}
                 sandbox={activeWorkspaceSandbox}
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
                 onBack={() => navigate({ view: "sandboxes" })}
                 onNotify={notify}
               />
@@ -556,7 +667,11 @@ export function App() {
                 onNotify={notify}
               />
             ) : route.view === "keys" ? (
-              <ApiKeysView onNotify={notify} />
+              <ApiKeysView
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
+                onNotify={notify}
+              />
             ) : route.view === "onboarding" ? (
               <OnboardingView
                 onContinue={() => navigate({ view: "sandboxes" })}
@@ -748,7 +863,7 @@ export function App() {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => handleSuspend(s)}
+                                    onClick={() => void handleSuspend(s)}
                                     className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md border border-input bg-card px-3 text-xs font-medium"
                                   >
                                     Suspend
@@ -757,7 +872,7 @@ export function App() {
                               ) : vp === "suspended" ? (
                                 <button
                                   type="button"
-                                  onClick={() => handleResume(s)}
+                                  onClick={() => void handleResume(s)}
                                   className="inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center rounded-md border border-input bg-card px-3 text-xs font-medium"
                                 >
                                   Resume
@@ -911,7 +1026,7 @@ export function App() {
                                         </button>
                                         <button
                                           type="button"
-                                          onClick={() => handleSuspend(s)}
+                                          onClick={() => void handleSuspend(s)}
                                           aria-label={`Suspend ${s.id}`}
                                           title={`Suspend ${s.id}`}
                                           className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -922,7 +1037,7 @@ export function App() {
                                     ) : vp === "suspended" ? (
                                       <button
                                         type="button"
-                                        onClick={() => handleResume(s)}
+                                        onClick={() => void handleResume(s)}
                                         aria-label={`Resume ${s.id}`}
                                         className="inline-flex h-7 cursor-pointer items-center rounded-md border border-input bg-card px-2 text-xs font-medium text-foreground hover:bg-muted"
                                       >

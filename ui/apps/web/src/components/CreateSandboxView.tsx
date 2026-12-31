@@ -1,17 +1,22 @@
 import {
   createSandboxSchema,
-  DEFAULT_PROFILES,
   FULL_USER_NAMESPACE,
+  SessionExpiredError,
+  tokenStore,
   type CreateSandboxInput,
+  type RawKennelPhase,
   type Sandbox,
 } from "@agent-farm/core";
 import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { controlPlaneClient, useProfilesQuery } from "../hooks/useControlPlane.ts";
 
 interface CreateSandboxViewProps {
   existingIds: string[];
   quotaUsed: number;
   quotaLimit: number;
+  dataMode?: "live" | "demo";
+  onSessionExpired?: () => void;
   onCancel: () => void;
   onCreated: (sandbox: Sandbox) => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
@@ -29,11 +34,14 @@ export function CreateSandboxView({
   existingIds,
   quotaUsed,
   quotaLimit,
+  dataMode = "demo",
+  onSessionExpired,
   onCancel,
   onCreated,
   onNotify,
 }: CreateSandboxViewProps) {
-  const [profile, setProfile] = useState(DEFAULT_PROFILES[0].name);
+  const { profiles } = useProfilesQuery(dataMode === "live", onSessionExpired);
+  const [profile, setProfile] = useState(profiles[0]?.name ?? "terminal");
   const [name, setName] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [repoURL, setRepoURL] = useState("");
@@ -50,6 +58,12 @@ export function CreateSandboxView({
   const [errors, setErrors] = useState<FieldError[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const errorSummaryRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (profiles.length > 0 && !profiles.some((p) => p.name === profile)) {
+      setProfile(profiles[0].name);
+    }
+  }, [profiles, profile]);
 
   const errorMap = new Map(errors.map((e) => [e.field, e.message]));
 
@@ -68,7 +82,7 @@ export function CreateSandboxView({
     return out;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
 
@@ -160,6 +174,52 @@ export function CreateSandboxView({
 
     setErrors([]);
     setIsSubmitting(true);
+
+    if (dataMode === "live") {
+      try {
+        const resp = await controlPlaneClient.createSandbox(payload);
+        if (resp.token) {
+          const selectedProfile = profiles.find((p) => p.name === profile);
+          tokenStore.set({
+            token: resp.token,
+            namespace: resp.namespace,
+            sandboxId: resp.kennelName,
+            launchPort: selectedProfile?.defaultPort ?? 7681,
+            expiresAtUnix: resp.expiresAtUnix,
+            scope: "browser-session",
+          });
+        }
+        const phase = (resp.phase ?? "Pending") as RawKennelPhase;
+        const created: Sandbox = {
+          id: resp.kennelName,
+          displayName: displayName.trim() || undefined,
+          ownerHandle: "alex",
+          namespace: resp.namespace,
+          profile,
+          rawPhase: phase,
+          repoDisplay: repoURL.trim()
+            ? `${repoURL.trim().replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "")}@${gitRef.trim() || "main"}`
+            : "—",
+          expiresIn: "72h",
+          requestId: resp.kennelName,
+          gatewayKeyRef: "Pending (waits on credentials)",
+          resourcesSummary: `${cpu} CPU · ${memoryGi}Gi · ${failedPodPolicy}`,
+          generation: 1,
+          conditions: [],
+        };
+        onCreated(created);
+        onNotify(`Created sandbox ${created.id} (idempotency key: ${created.id})`);
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          onSessionExpired?.();
+        } else {
+          onNotify(err instanceof Error ? err.message : "Failed to create sandbox", "error");
+        }
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
 
     const reqId = `req_${Math.random().toString(16).slice(2, 18)}`;
     const newSandbox: Sandbox = {
@@ -277,7 +337,7 @@ export function CreateSandboxView({
               1. Profile (SandboxTemplate)
             </legend>
             <div className="grid gap-2.5 sm:grid-cols-3">
-              {DEFAULT_PROFILES.map((p) => {
+              {profiles.map((p) => {
                 const selected = profile === p.name;
                 return (
                   <label
