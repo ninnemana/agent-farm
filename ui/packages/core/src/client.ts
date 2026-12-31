@@ -120,6 +120,43 @@ export interface MintTokenApiResponse {
   browserURL?: string;
 }
 
+export interface UserMeResponse {
+  name: string;
+  namespace: string;
+  subject: string;
+  email: string;
+  team?: string;
+  displayName?: string;
+  conditions?: BackendConditionSummary[];
+}
+
+export interface OnboardUserResponse {
+  name: string;
+  namespace: string;
+  subject: string;
+  email: string;
+  team?: string;
+  displayName?: string;
+}
+
+export interface SetUserCredentialsRequest {
+  projectID: string;
+  credentialsJSON: string;
+}
+
+export interface SetUserCredentialsResponse {
+  status: string;
+}
+
+export interface WriteMCPCredentialsRequest {
+  credentials: Record<string, string>;
+}
+
+export interface WriteMCPCredentialsResponse {
+  status: string;
+  backendPath: string;
+}
+
 export interface BackendConditionSummary {
   type: string;
   status: string;
@@ -280,6 +317,7 @@ export interface ControlPlaneClientOptions {
 
 /**
  * Typed HTTP/JSON client aligned with cmd/sandbox-controlplane routes:
+ * - /v1/users/me, /v1/users/onboard, /v1/users/credentials, /v1/users/credentials/mcp
  * - /v1/sandboxes, /v1/sandboxes/resume, /v1/sandboxes/suspend, /v1/sandboxes/{name}
  * - /v1/sandboxes/{name}/chat (SSE)
  * - /v1/tokens/mint, /v1/profiles, /v1/keys, /v1/keys/{id}
@@ -365,6 +403,38 @@ export class ControlPlaneClient {
     } catch {
       throw new NonJsonResponseError(resp.status, `Invalid JSON response from ${path}`);
     }
+  }
+
+  getMe(): Promise<UserMeResponse> {
+    return this.request("/v1/users/me", { method: "GET" });
+  }
+
+  onboardUser(): Promise<OnboardUserResponse> {
+    return this.request("/v1/users/onboard", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  setUserCredentials(
+    projectID: string,
+    credentialsJSON: string
+  ): Promise<SetUserCredentialsResponse> {
+    const payload: SetUserCredentialsRequest = { projectID, credentialsJSON };
+    return this.request("/v1/users/credentials", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  writeMCPCredentials(
+    credentials: Record<string, string>
+  ): Promise<WriteMCPCredentialsResponse> {
+    const payload: WriteMCPCredentialsRequest = { credentials };
+    return this.request("/v1/users/credentials/mcp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   async listSandboxes(): Promise<{ sandboxes: Sandbox[] }> {

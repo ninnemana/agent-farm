@@ -5,6 +5,7 @@ import { controlPlaneClient } from "../hooks/useControlPlane.ts";
 interface DeleteSandboxDialogProps {
   sandbox: Sandbox;
   dataMode?: "live" | "demo";
+  isDeleting?: boolean;
   onSessionExpired?: () => void;
   onCancel: () => void;
   onConfirm: (sandbox: Sandbox) => void;
@@ -13,6 +14,7 @@ interface DeleteSandboxDialogProps {
 export function DeleteSandboxDialog({
   sandbox,
   dataMode = "demo",
+  isDeleting = false,
   onSessionExpired,
   onCancel,
   onConfirm,
@@ -122,26 +124,28 @@ export function DeleteSandboxDialog({
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             placeholder={sandbox.id}
+            disabled={isDeleting}
             autoFocus
-            className="h-8 rounded-md border border-input bg-card px-2.5 font-mono text-[13px] text-foreground"
+            className="h-8 rounded-md border border-input bg-card px-2.5 font-mono text-[13px] text-foreground disabled:opacity-60"
           />
         </div>
 
         <div className="flex justify-end gap-2">
           <button
             type="button"
+            disabled={isDeleting}
             onClick={onCancel}
-            className="h-8 cursor-pointer rounded-md border border-input bg-card px-3 text-xs font-medium text-foreground hover:bg-muted"
+            className="h-8 cursor-pointer rounded-md border border-input bg-card px-3 text-xs font-medium text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
-            disabled={!matched}
+            disabled={!matched || isDeleting}
             onClick={() => onConfirm(sandbox)}
             className="h-8 cursor-pointer rounded-md bg-destructive px-3 text-xs font-medium text-destructive-foreground hover:bg-destructive-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Delete {sandbox.id}
+            {isDeleting ? "Deleting…" : `Delete ${sandbox.id}`}
           </button>
         </div>
       </div>

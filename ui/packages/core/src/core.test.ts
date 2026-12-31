@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildBrowserBootstrapUrl,
+  ControlPlaneApiError,
   ControlPlaneClient,
   createSandboxSchema,
   CSRF_COOKIE_NAME,
@@ -86,9 +87,12 @@ test("InMemoryTokenStore expires stale tokens and formats browser bootstrap URL"
     launchPort: 7681,
     expiresAtUnix: future,
     scope: "browser-session" as const,
+    browserURL: "https://router.prod.example.com/sandbox/u-9f2c1a7b4e6d8c0a2b4d6f8e0a2c4e6d/test-project/",
   };
   tokenStore.set(entry);
-  assert.equal(tokenStore.get(entry.namespace, entry.sandboxId)?.token, entry.token);
+  const cached = tokenStore.get(entry.namespace, entry.sandboxId);
+  assert.equal(cached?.token, entry.token);
+  assert.equal(cached?.browserURL, entry.browserURL);
   assert.equal(
     buildBrowserBootstrapUrl("https://router.example.com/", entry),
     "https://router.example.com/sandbox/u-9f2c1a7b4e6d8c0a2b4d6f8e0a2c4e6d/test-project/7681/?token=v2.k1.payload.sig"
@@ -423,5 +427,145 @@ test("ControlPlaneClient listSandboxes maps backend SandboxSummary JSON", async 
         }),
         { status: 200, headers: { "content-type": "application/json" } }
       )
+  );
+});
+
+test("ControlPlaneClient user & credentials methods send expected paths, payloads, and CSRF headers", async () => {
+  const client = new ControlPlaneClient();
+  await withMockEnv(
+    async (calls) => {
+      const me = await client.getMe();
+      assert.equal(me.namespace, "u-abc");
+      assert.equal(me.email, "alex@company.com");
+      assert.equal(me.conditions?.[0].type, "Ready");
+
+      const onboarded = await client.onboardUser();
+      assert.equal(onboarded.name, "u-abc");
+      assert.equal(onboarded.team, "eng");
+
+      const creds = await client.setUserCredentials("my-gcp-project", '{"type":"service_account"}');
+      assert.equal(creds.status, "saved");
+
+      const mcp = await client.writeMCPCredentials({ GITHUB_TOKEN: "ghp_test", SLACK_KEY: "xoxb_test" });
+      assert.equal(mcp.status, "saved");
+      assert.equal(mcp.backendPath, "teams/eng/users/abc/mcp");
+
+      assert.equal(calls.length, 4);
+
+      // GET /v1/users/me must NOT attach CSRF header
+      assert.equal(calls[0].url, "/v1/users/me");
+      assert.equal(calls[0].init?.method, "GET");
+      assert.equal((calls[0].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], undefined);
+
+      // POST /v1/users/onboard attaches CSRF and sends {}
+      assert.equal(calls[1].url, "/v1/users/onboard");
+      assert.equal(calls[1].init?.method, "POST");
+      assert.equal((calls[1].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], "csrf-user-1");
+      assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {});
+
+      // POST /v1/users/credentials attaches CSRF and sends { projectID, credentialsJSON }
+      assert.equal(calls[2].url, "/v1/users/credentials");
+      assert.equal(calls[2].init?.method, "POST");
+      assert.equal((calls[2].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], "csrf-user-1");
+      assert.deepEqual(JSON.parse(String(calls[2].init?.body)), {
+        projectID: "my-gcp-project",
+        credentialsJSON: '{"type":"service_account"}',
+      });
+
+      // POST /v1/users/credentials/mcp attaches CSRF and sends { credentials }
+      assert.equal(calls[3].url, "/v1/users/credentials/mcp");
+      assert.equal(calls[3].init?.method, "POST");
+      assert.equal((calls[3].init?.headers as Record<string, string>)[CSRF_HEADER_NAME], "csrf-user-1");
+      assert.deepEqual(JSON.parse(String(calls[3].init?.body)), {
+        credentials: { GITHUB_TOKEN: "ghp_test", SLACK_KEY: "xoxb_test" },
+      });
+    },
+    (url, init) => {
+      if (url === "/v1/users/me" && init?.method === "GET") {
+        return new Response(
+          JSON.stringify({
+            name: "u-abc",
+            namespace: "u-abc",
+            subject: "okta|alex",
+            email: "alex@company.com",
+            team: "eng",
+            displayName: "Alex",
+            conditions: [{ type: "Ready", status: "True", reason: "Reconciled" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "/v1/users/onboard" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            name: "u-abc",
+            namespace: "u-abc",
+            subject: "okta|alex",
+            email: "alex@company.com",
+            team: "eng",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "/v1/users/credentials" && init?.method === "POST") {
+        return new Response(JSON.stringify({ status: "saved" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === "/v1/users/credentials/mcp" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ status: "saved", backendPath: "teams/eng/users/abc/mcp" }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ error: "unexpected route" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    `${CSRF_COOKIE_NAME}=csrf-user-1`
+  );
+});
+
+test("ControlPlaneClient getMe surfaces 404 ControlPlaneApiError and 401 SessionExpiredError", async () => {
+  const client = new ControlPlaneClient();
+
+  await withMockEnv(
+    async () => {
+      await assert.rejects(
+        () => client.getMe(),
+        (err: unknown) => {
+          assert.ok(err instanceof ControlPlaneApiError);
+          assert.equal(err.status, 404);
+          assert.equal(isOfflineFallbackError(err), false);
+          return true;
+        }
+      );
+    },
+    () =>
+      new Response(JSON.stringify({ error: "user not found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      })
+  );
+
+  await withMockEnv(
+    async () => {
+      await assert.rejects(
+        () => client.getMe(),
+        (err: unknown) => {
+          assert.ok(err instanceof SessionExpiredError);
+          assert.equal(err.status, 401);
+          assert.equal(isOfflineFallbackError(err), false);
+          return true;
+        }
+      );
+    },
+    () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
   );
 });

@@ -2,25 +2,44 @@ import {
   buildBrowserBootstrapUrl,
   formatScopedHandle,
   normalizeKennelPhase,
+  SessionExpiredError,
   tokenStore,
+  type MintedToken,
   type Sandbox,
 } from "@agent-farm/core";
 import { ArrowLeft, Copy, Terminal } from "lucide-react";
 import { useState } from "react";
+import { controlPlaneClient } from "../hooks/useControlPlane.ts";
 import { PhaseBadge } from "./PhaseBadge.tsx";
 
 type ClientTarget = "browser" | "zed" | "claude-code" | "vscode" | "cursor" | "curl";
 
 interface ConnectClientsViewProps {
   sandbox: Sandbox;
+  dataMode?: "live" | "demo";
+  onSessionExpired?: () => void;
   onBack: () => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
 }
 
 const ROUTER_BASE = "https://sandbox-router.internal.agentfarm.dev";
 
+function formatBootstrapUrlFromResponse(
+  browserURL: string | undefined,
+  entry: MintedToken
+): string {
+  const trimmed = browserURL?.trim();
+  if (!trimmed) {
+    return buildBrowserBootstrapUrl(ROUTER_BASE, entry);
+  }
+  const base = trimmed.replace(/\/+$/, "");
+  return `${base}/${entry.launchPort}/?token=${encodeURIComponent(entry.token)}`;
+}
+
 export function ConnectClientsView({
   sandbox,
+  dataMode = "demo",
+  onSessionExpired,
   onBack,
   onNotify,
 }: ConnectClientsViewProps) {
@@ -29,21 +48,60 @@ export function ConnectClientsView({
   const [port, setPort] = useState(7681);
   const [routeMethod, setRouteMethod] = useState("POST");
   const [routePath, setRoutePath] = useState("/v1/chat/completions");
+  const [isMinting, setIsMinting] = useState(false);
+  const [mintError, setMintError] = useState<string | null>(null);
   const [mintedUrl, setMintedUrl] = useState<string | null>(() => {
     const existing = tokenStore.get(sandbox.namespace, sandbox.id);
-    return existing ? buildBrowserBootstrapUrl(ROUTER_BASE, existing) : null;
+    return existing ? formatBootstrapUrlFromResponse(existing.browserURL, existing) : null;
   });
 
   const apiUrl = `${ROUTER_BASE}/sandbox/${sandbox.namespace}/${sandbox.id}/${port}/`;
 
-  const handleMintBrowser = () => {
-    const entry = {
+  const handleMintBrowser = async () => {
+    if (isMinting) return;
+
+    if (dataMode === "live") {
+      setIsMinting(true);
+      setMintError(null);
+      try {
+        const resp = await controlPlaneClient.mintToken({
+          namespace: sandbox.namespace,
+          kennelName: sandbox.id,
+        });
+        const entry: MintedToken = {
+          token: resp.token,
+          namespace: sandbox.namespace,
+          sandboxId: sandbox.id,
+          launchPort: port,
+          expiresAtUnix: resp.expiresAtUnix,
+          scope: "browser-session",
+          browserURL: resp.browserURL,
+        };
+        tokenStore.set(entry);
+        setMintedUrl(formatBootstrapUrlFromResponse(resp.browserURL, entry));
+        onNotify(`Minted sandbox-scoped browser token (MintToken port=0) for ${sandbox.id}`);
+      } catch (err) {
+        if (err instanceof SessionExpiredError) {
+          onSessionExpired?.();
+        } else {
+          const msg =
+            err instanceof Error ? err.message : "Failed to mint browser session token";
+          setMintError(msg);
+          onNotify(msg, "error");
+        }
+      } finally {
+        setIsMinting(false);
+      }
+      return;
+    }
+
+    const entry: MintedToken = {
       token: `v2.k1.${sandbox.id}.${Math.random().toString(36).slice(2, 10)}`,
       namespace: sandbox.namespace,
       sandboxId: sandbox.id,
       launchPort: port,
       expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
-      scope: "browser-session" as const,
+      scope: "browser-session",
     };
     tokenStore.set(entry);
     setMintedUrl(buildBrowserBootstrapUrl(ROUTER_BASE, entry));
@@ -184,12 +242,12 @@ export function ConnectClientsView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={phase !== "ready"}
-              onClick={handleMintBrowser}
+              disabled={phase !== "ready" || isMinting}
+              onClick={() => void handleMintBrowser()}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Mint Browser Session Token</span>
+              <span>{isMinting ? "Minting…" : "Mint Browser Session Token"}</span>
             </button>
             {phase !== "ready" ? (
               <span className="text-xs text-muted-foreground">
@@ -197,6 +255,14 @@ export function ConnectClientsView({
               </span>
             ) : null}
           </div>
+          {mintError ? (
+            <div
+              role="alert"
+              className="rounded-md border border-status-failed-border bg-status-failed-bg px-3 py-2 text-xs text-status-failed"
+            >
+              {mintError}
+            </div>
+          ) : null}
           {mintedUrl ? (
             <div className="grid gap-2 rounded-md border border-status-ready-border bg-status-ready-bg p-3 text-xs text-status-ready">
               <div className="font-semibold">Ephemeral session URL ready (in-memory only · 15m TTL)</div>
