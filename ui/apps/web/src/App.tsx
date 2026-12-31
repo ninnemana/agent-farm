@@ -25,12 +25,17 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DeleteSandboxDialog } from "./components/DeleteSandboxDialog.tsx";
 import { PhaseBadge } from "./components/PhaseBadge.tsx";
 import type { ThemePreference } from "./components/SettingsView.tsx";
 import { WhyInspector } from "./components/WhyInspector.tsx";
-import { useSandboxesQuery, useSandboxMutations } from "./hooks/useControlPlane.ts";
+import {
+  retryAuthQueries,
+  useSandboxesQuery,
+  useSandboxMutations,
+} from "./hooks/useControlPlane.ts";
 import { parseRoute, routeToPath, type AppRoute } from "./router.ts";
 
 const CreateSandboxView = lazy(() =>
@@ -82,10 +87,11 @@ export function App() {
     useSandboxMutations(markSessionExpired);
   const setSandboxes = setLocalSandboxes;
 
+  const queryClient = useQueryClient();
+
   const handleRetryAuth = useCallback(() => {
-    clearSessionExpired();
-    void refetch();
-  }, [clearSessionExpired, refetch]);
+    retryAuthQueries(queryClient, clearSessionExpired, refetch);
+  }, [clearSessionExpired, queryClient, refetch]);
 
   const [route, setRoute] = useState<AppRoute>(() =>
     typeof window !== "undefined"
@@ -503,9 +509,12 @@ export function App() {
             </button>
             <a
               href="/auth/login"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Sign in in a new tab"
               className="inline-flex h-7 items-center rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary-hover"
             >
-              Sign In
+              Sign In (new tab)
             </a>
           </div>
         </div>

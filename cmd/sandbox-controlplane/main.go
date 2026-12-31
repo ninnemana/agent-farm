@@ -421,6 +421,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 	}))
 
 	mux.Handle("POST /v1/sandboxes", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -460,6 +461,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 	}))
 
 	mux.Handle("POST /v1/sandboxes/resume", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -499,6 +501,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 	}))
 
 	mux.Handle("POST /v1/tokens/mint", protect(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		caller, ok := CallerFromContext(r.Context())
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -720,7 +723,6 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 		}
 
 		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Time{})
 
 		startedSSE := false
 		startSSE := func() {
@@ -728,6 +730,7 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 				return
 			}
 			startedSSE = true
+			_ = rc.SetWriteDeadline(time.Time{})
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Accel-Buffering", "no")
@@ -982,15 +985,16 @@ func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager
 	}
 
 	bff, err := controlplane.NewBFFHandler(controlplane.BFFConfig{
-		Issuer:            opts.oktaIssuer,
-		ClientID:          opts.clientID,
-		ClientSecret:      clientSecret,
-		RedirectURL:       opts.redirectURL,
-		Sessions:          sessions,
-		Verifier:          auth,
-		IDTokenVerifier:   idTokenVerifier,
-		HTTPClient:        opts.httpClient,
-		AllowInsecureHTTP: opts.allowInsecureHTTP,
+		Issuer:                        opts.oktaIssuer,
+		ClientID:                      opts.clientID,
+		ClientSecret:                  clientSecret,
+		RedirectURL:                   opts.redirectURL,
+		Sessions:                      sessions,
+		Verifier:                      auth,
+		IDTokenVerifier:               idTokenVerifier,
+		HTTPClient:                    opts.httpClient,
+		AllowInsecureHTTP:             opts.allowInsecureHTTP,
+		AllowInsecureLoopbackRedirect: opts.allowInsecureCookies,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1084,7 +1088,7 @@ func main() {
 	bffClientSecretFile := flag.String("bff-oidc-client-secret-file", "", "Optional path to file containing OIDC client secret for browser BFF token exchange")
 	bffRedirectURL := flag.String("bff-redirect-url", "", "OIDC callback URL (e.g. https://agentfarm.example.com/auth/callback) for browser BFF login")
 	bffSessionSecretFile := flag.String("bff-session-secret-file", "", "Path to >=32-byte secret file used to encrypt BFF session cookies")
-	allowInsecureCookies := flag.Bool("allow-insecure-cookies", false, "Allow setting BFF session/CSRF cookies without Secure attribute (non-production HTTP only)")
+	allowInsecureCookies := flag.Bool("allow-insecure-cookies", false, "Allow non-Secure BFF session/CSRF cookies and loopback http:// --bff-redirect-url (non-production local HTTP only)")
 
 	logging := zap.Options{}
 	logging.BindFlags(flag.CommandLine)

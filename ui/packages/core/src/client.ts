@@ -570,10 +570,14 @@ export class ControlPlaneClient {
       return "continue";
     };
 
+    let streamDone = false;
     try {
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          streamDone = true;
+          break;
+        }
         buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
 
         let boundary = buffer.indexOf("\n\n");
@@ -581,6 +585,7 @@ export class ControlPlaneClient {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
           if (processFrame(frame) === "done") {
+            streamDone = true;
             await reader.cancel().catch(() => {});
             return;
           }
@@ -593,6 +598,9 @@ export class ControlPlaneClient {
         processFrame(buffer);
       }
     } finally {
+      if (!streamDone) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
     }
   }

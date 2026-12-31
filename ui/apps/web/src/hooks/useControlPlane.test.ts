@@ -15,6 +15,7 @@ import {
   fetchSandboxesForQuery,
   MAX_QUERY_RETRIES,
   resolveSandboxesMode,
+  retryAuthQueries,
   selectVisibleSandboxes,
   shouldRetryQuery,
 } from "./useControlPlane.ts";
@@ -237,4 +238,22 @@ test("fetchProfilesForQuery falls back to DEFAULT_PROFILES on offline errors and
       }),
     (err: unknown) => err instanceof ControlPlaneApiError && err.status === 500
   );
+});
+
+test("retryAuthQueries clears session expiry, invalidates all queries, and refetches sandboxes", () => {
+  const calls: string[] = [];
+  retryAuthQueries(
+    {
+      invalidateQueries: async () => {
+        calls.push("invalidateQueries");
+      },
+    },
+    () => {
+      calls.push("clearSessionExpired");
+    },
+    async () => {
+      calls.push("refetchSandboxes");
+    }
+  );
+  assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries", "refetchSandboxes"]);
 });

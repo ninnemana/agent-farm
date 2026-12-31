@@ -304,19 +304,23 @@ test("ControlPlaneClient streamChat parses incremental SSE chunks, handles error
     `${CSRF_COOKIE_NAME}=csrf-sse`
   );
 
-  // Error frame
+  // Error frame cancels the underlying stream reader before releasing lock
+  let cancelledOnError = false;
   await withMockEnv(
     async () => {
       await assert.rejects(
         () => client.streamChat("payments-api", "fail", { onChunk: () => {} }),
         /boom/
       );
+      assert.equal(cancelledOnError, true);
     },
     () => {
       const stream = new ReadableStream({
         start(controller) {
           controller.enqueue(enc.encode('event: error\ndata: {"error":"boom"}\n\n'));
-          controller.close();
+        },
+        cancel() {
+          cancelledOnError = true;
         },
       });
       return new Response(stream, {

@@ -42,9 +42,15 @@ func TestHandler_SPAFallbackAnd404Guards(t *testing.T) {
 	// Unknown API, auth, metrics, well-known, and missing asset paths must return 404, not index.html.
 	for _, path := range []string{
 		"/v1/unknown",
+		"//v1/unknown",
+		"/foo/../v1/unknown",
 		"/auth/unknown",
+		"/foo/../auth/login",
 		"/metrics",
+		"/foo/../metrics",
+		"/.well-known/",
 		"/.well-known/openid-configuration",
+		"/foo/../.well-known/openid-configuration",
 		"/assets/missing.js",
 	} {
 		req = httptest.NewRequest(http.MethodGet, path, nil)

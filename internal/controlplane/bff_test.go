@@ -485,3 +485,161 @@ func TestBFFHandler_FullPKCEFlowAndSecurity(t *testing.T) {
 		t.Fatalf("expected cleared session cookie on logout, got %+v", cleared)
 	}
 }
+
+func TestBFFHandler_CallbackFailsClosedOnInvalidIDToken(t *testing.T) {
+	var idpSrv *httptest.Server
+	const (
+		clientID         = "agentfarm-web"
+		redirectURL      = "http://127.0.0.1:8080/auth/callback"
+		invalidIDToken   = "invalid-id-token"
+		validAccessToken = "valid-access-token"
+	)
+
+	idpMux := http.NewServeMux()
+	idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":                 idpSrv.URL,
+			"authorization_endpoint": idpSrv.URL + "/oauth2/authorize",
+			"token_endpoint":         idpSrv.URL + "/oauth2/token",
+		})
+	})
+	idpMux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token":     invalidIDToken,
+			"access_token": validAccessToken,
+			"token_type":   "Bearer",
+		})
+	})
+	idpSrv = httptest.NewServer(idpMux)
+	defer idpSrv.Close()
+
+	sm, err := NewSessionManager(testSessionSecret(21), time.Hour, true)
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	alice := Caller{Subject: "okta|alice", Email: "alice@example.com"}
+
+	bff, err := NewBFFHandler(BFFConfig{
+		Issuer:            idpSrv.URL,
+		ClientID:          clientID,
+		RedirectURL:       redirectURL,
+		Sessions:          sm,
+		Verifier:          &stubTokenVerifier{tokens: map[string]Caller{validAccessToken: alice}},
+		IDTokenVerifier:   &stubTokenVerifier{tokens: map[string]Caller{}},
+		HTTPClient:        idpSrv.Client(),
+		AllowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewBFFHandler: %v", err)
+	}
+
+	loginRec := httptest.NewRecorder()
+	bff.HandleLogin(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("GET /auth/login status = %d, want 302", loginRec.Code)
+	}
+	loc, err := url.Parse(loginRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse Location header: %v", err)
+	}
+	stateCookie := findCookie(loginRec.Result().Cookies(), StateCookieName)
+	if stateCookie == nil {
+		t.Fatalf("missing %s cookie", StateCookieName)
+	}
+
+	cbRec := httptest.NewRecorder()
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=auth-code-123&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	cbReq.AddCookie(stateCookie)
+	bff.HandleCallback(cbRec, cbReq)
+
+	if cbRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /auth/callback status = %d, want 401 (body=%s)", cbRec.Code, cbRec.Body.String())
+	}
+	if sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName); sessCookie != nil {
+		t.Fatalf("expected no %s cookie when id_token verification fails, got %+v", SessionCookieName, sessCookie)
+	}
+}
+
+func TestBFFHandler_AllowInsecureLoopbackRedirect(t *testing.T) {
+	var tlsSrv *httptest.Server
+	tlsMux := http.NewServeMux()
+	tlsMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":                 tlsSrv.URL,
+			"authorization_endpoint": tlsSrv.URL + "/oauth2/authorize",
+			"token_endpoint":         tlsSrv.URL + "/oauth2/token",
+		})
+	})
+	tlsSrv = httptest.NewTLSServer(tlsMux)
+	defer tlsSrv.Close()
+
+	sm, err := NewSessionManager(testSessionSecret(29), time.Hour, true)
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	verifier := &stubTokenVerifier{tokens: map[string]Caller{"tok": {Subject: "okta|alice"}}}
+
+	t.Run("allows loopback http redirect with https issuer when AllowInsecureLoopbackRedirect is true", func(t *testing.T) {
+		bff, err := NewBFFHandler(BFFConfig{
+			Issuer:                        tlsSrv.URL,
+			ClientID:                      "agentfarm-web",
+			RedirectURL:                   "http://127.0.0.1:8080/auth/callback",
+			Sessions:                      sm,
+			Verifier:                      verifier,
+			HTTPClient:                    tlsSrv.Client(),
+			AllowInsecureHTTP:             false,
+			AllowInsecureLoopbackRedirect: true,
+		})
+		if err != nil || bff == nil {
+			t.Fatalf("NewBFFHandler failed for loopback redirect: bff=%v err=%v", bff, err)
+		}
+	})
+
+	t.Run("rejects non-loopback http redirect even when AllowInsecureLoopbackRedirect is true", func(t *testing.T) {
+		if _, err := NewBFFHandler(BFFConfig{
+			Issuer:                        tlsSrv.URL,
+			ClientID:                      "agentfarm-web",
+			RedirectURL:                   "http://example.com/auth/callback",
+			Sessions:                      sm,
+			Verifier:                      verifier,
+			HTTPClient:                    tlsSrv.Client(),
+			AllowInsecureHTTP:             false,
+			AllowInsecureLoopbackRedirect: true,
+		}); err == nil {
+			t.Fatal("expected error for non-loopback http:// redirect URL")
+		}
+	})
+
+	t.Run("rejects loopback http redirect when both flags are false", func(t *testing.T) {
+		if _, err := NewBFFHandler(BFFConfig{
+			Issuer:                        tlsSrv.URL,
+			ClientID:                      "agentfarm-web",
+			RedirectURL:                   "http://127.0.0.1:8080/auth/callback",
+			Sessions:                      sm,
+			Verifier:                      verifier,
+			HTTPClient:                    tlsSrv.Client(),
+			AllowInsecureHTTP:             false,
+			AllowInsecureLoopbackRedirect: false,
+		}); err == nil {
+			t.Fatal("expected error for http://127.0.0.1 redirect URL when both insecure flags are false")
+		}
+	})
+
+	t.Run("keeps https requirement on issuer when only AllowInsecureLoopbackRedirect is true", func(t *testing.T) {
+		if _, err := NewBFFHandler(BFFConfig{
+			Issuer:                        "http://127.0.0.1:9999",
+			ClientID:                      "agentfarm-web",
+			RedirectURL:                   "http://127.0.0.1:8080/auth/callback",
+			Sessions:                      sm,
+			Verifier:                      verifier,
+			HTTPClient:                    tlsSrv.Client(),
+			AllowInsecureHTTP:             false,
+			AllowInsecureLoopbackRedirect: true,
+		}); err == nil {
+			t.Fatal("expected error for http:// issuer when AllowInsecureHTTP is false")
+		}
+	})
+}

@@ -246,6 +246,16 @@ export function useApiKeysQuery(
   };
 }
 
+export function retryAuthQueries(
+  queryClient: Pick<ReturnType<typeof useQueryClient>, "invalidateQueries">,
+  clearSessionExpired: () => void,
+  refetchSandboxes: () => Promise<unknown>
+): void {
+  clearSessionExpired();
+  void queryClient.invalidateQueries();
+  void refetchSandboxes();
+}
+
 export function useSandboxMutations(onSessionExpired?: () => void) {
   const queryClient = useQueryClient();
 

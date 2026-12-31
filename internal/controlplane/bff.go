@@ -343,17 +343,18 @@ type TokenVerifier interface {
 
 // BFFConfig configures OIDC Authorization Code + PKCE S256 browser authentication.
 type BFFConfig struct {
-	Issuer            string
-	ClientID          string
-	ClientSecret      string
-	RedirectURL       string
-	Scopes            []string
-	Sessions          *SessionManager
-	Verifier          TokenVerifier
-	IDTokenVerifier   TokenVerifier
-	HTTPClient        *http.Client
-	AllowInsecureHTTP bool
-	Now               func() time.Time
+	Issuer                        string
+	ClientID                      string
+	ClientSecret                  string
+	RedirectURL                   string
+	Scopes                        []string
+	Sessions                      *SessionManager
+	Verifier                      TokenVerifier
+	IDTokenVerifier               TokenVerifier
+	HTTPClient                    *http.Client
+	AllowInsecureHTTP             bool
+	AllowInsecureLoopbackRedirect bool
+	Now                           func() time.Time
 }
 
 type bffDiscoveryDoc struct {
@@ -393,7 +394,7 @@ func NewBFFHandler(cfg BFFConfig) (*BFFHandler, error) {
 	if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientID) != cfg.ClientID {
 		return nil, errors.New("controlplane: bff client ID is required")
 	}
-	if err := validateOIDCEndpointURL(cfg.RedirectURL, cfg.AllowInsecureHTTP, false); err != nil {
+	if err := validateOIDCEndpointURL(cfg.RedirectURL, cfg.AllowInsecureHTTP || cfg.AllowInsecureLoopbackRedirect, false); err != nil {
 		return nil, fmt.Errorf("controlplane: bff invalid redirect URL: %w", err)
 	}
 	if cfg.Sessions == nil {
@@ -766,11 +767,15 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *BFFHandler) verifyExchangedTokens(ctx context.Context, tok oidcTokenResponse) (Caller, bool) {
-	if tok.IDToken != "" && h.idTokenVerifier != nil {
-		caller, err := h.idTokenVerifier.Authenticate(ctx, tok.IDToken)
-		if err == nil && strings.TrimSpace(caller.Subject) != "" {
-			return caller, true
+	if tok.IDToken != "" {
+		if h.idTokenVerifier == nil {
+			return Caller{}, false
 		}
+		caller, err := h.idTokenVerifier.Authenticate(ctx, tok.IDToken)
+		if err != nil || strings.TrimSpace(caller.Subject) == "" {
+			return Caller{}, false
+		}
+		return caller, true
 	}
 	if tok.AccessToken != "" && h.verifier != nil {
 		caller, err := h.verifier.Authenticate(ctx, tok.AccessToken)

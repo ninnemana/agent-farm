@@ -235,6 +235,9 @@ func TestHTTPHandler_EndToEndAndErrorMapping(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/sandboxes status = %d, body = %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/sandboxes Cache-Control = %q, want no-store", got)
+	}
 	var createResp controlplane.CreateSandboxResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
 		t.Fatalf("unmarshal createResp: %v", err)
@@ -248,11 +251,17 @@ func TestHTTPHandler_EndToEndAndErrorMapping(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/sandboxes/resume status = %d, body = %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/sandboxes/resume Cache-Control = %q, want no-store", got)
+	}
 
 	// 4. MintToken happy path.
 	rec = doPost("/v1/tokens/mint", `{"namespace":"`+aliceNS+`","kennelName":"box-1","port":8080,"method":"GET","path":"/"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/tokens/mint status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("POST /v1/tokens/mint Cache-Control = %q, want no-store", got)
 	}
 	var mintResp controlplane.MintTokenResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &mintResp); err != nil {
@@ -1493,6 +1502,73 @@ func TestBuildBFF(t *testing.T) {
 		}, auth)
 		if err != nil || sessions == nil || bff == nil {
 			t.Fatalf("buildBFF valid = (%v, %v, %v), want non-nil without error", sessions, bff, err)
+		}
+	})
+
+	t.Run("wires allowInsecureCookies to AllowInsecureLoopbackRedirect with https issuer", func(t *testing.T) {
+		var tlsSrv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 tlsSrv.URL,
+				"authorization_endpoint": tlsSrv.URL + "/authorize",
+				"token_endpoint":         tlsSrv.URL + "/token",
+			})
+		})
+		tlsSrv = httptest.NewTLSServer(mux)
+		defer tlsSrv.Close()
+
+		dir := t.TempDir()
+		sessFile := filepath.Join(dir, "session.key")
+		if err := os.WriteFile(sessFile, bytes.Repeat([]byte("k"), 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+			"tok": {Subject: "okta|alice"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Loopback http:// redirect succeeds when allowInsecureCookies is true (even with allowInsecureHTTP=false).
+		sessions, bff, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth)
+		if err != nil || sessions == nil || bff == nil {
+			t.Fatalf("buildBFF loopback redirect with allowInsecureCookies=true = (%v, %v, %v), want success", sessions, bff, err)
+		}
+
+		// Non-loopback http:// redirect still fails even when allowInsecureCookies=true.
+		if _, _, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://example.com/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: true,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth); err == nil {
+			t.Fatal("expected error for non-loopback http:// redirect URL")
+		}
+
+		// Loopback http:// redirect fails when allowInsecureCookies=false and allowInsecureHTTP=false.
+		if _, _, err := buildBFF(bffOptions{
+			oktaIssuer:           tlsSrv.URL,
+			clientID:             "web-client",
+			redirectURL:          "http://127.0.0.1:8080/auth/callback",
+			sessionSecretFile:    sessFile,
+			allowInsecureCookies: false,
+			allowInsecureHTTP:    false,
+			httpClient:           tlsSrv.Client(),
+		}, auth); err == nil {
+			t.Fatal("expected error for loopback http:// redirect URL when allowInsecureCookies=false")
 		}
 	})
 }

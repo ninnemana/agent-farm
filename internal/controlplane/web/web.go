@@ -29,18 +29,20 @@ func Handler() http.Handler {
 			return
 		}
 
+		cleaned := path.Clean("/" + r.URL.Path)
+
 		// Never mask unknown API, auth, metrics, or well-known routes with the SPA shell.
-		if strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1" ||
-			strings.HasPrefix(r.URL.Path, "/auth/") || r.URL.Path == "/auth" ||
-			strings.HasPrefix(r.URL.Path, "/metrics/") || r.URL.Path == "/metrics" ||
-			strings.HasPrefix(r.URL.Path, "/.well-known/") {
+		if strings.HasPrefix(cleaned, "/v1/") || cleaned == "/v1" ||
+			strings.HasPrefix(cleaned, "/auth/") || cleaned == "/auth" ||
+			strings.HasPrefix(cleaned, "/metrics/") || cleaned == "/metrics" ||
+			strings.HasPrefix(cleaned, "/.well-known/") || cleaned == "/.well-known" {
 			http.NotFound(w, r)
 			return
 		}
 
 		setSecurityHeaders(w)
 
-		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		cleanPath := strings.TrimPrefix(cleaned, "/")
 		if cleanPath == "" || cleanPath == "." {
 			serveIndex(w, sub)
 			return
