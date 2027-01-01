@@ -11,7 +11,12 @@ import {
   type UserMeResponse,
 } from "@agent-farm/core";
 import {
+  fetchActivitySummaryForQuery,
+  fetchAdminTeamsForQuery,
+  fetchAdminUsersForQuery,
   fetchApiKeysForQuery,
+  fetchCurrentUserForQuery,
+  fetchPresetsForQuery,
   fetchProfilesForQuery,
   fetchSandboxesForQuery,
   fetchUserMeForQuery,
@@ -339,4 +344,111 @@ test("retryAuthQueries clears session expiry and invalidates queries once withou
     }
   );
   assert.deepEqual(calls, ["clearSessionExpired", "invalidateQueries"]);
+});
+
+test("fetchCurrentUserForQuery rethrows 401, falls back to /auth/me on 404 for un-onboarded admins, and fails closed otherwise", async () => {
+  const adminUser = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => ({
+      name: "u-admin",
+      namespace: "u-admin",
+      subject: "okta|admin",
+      email: "admin@example.com",
+      isAdmin: true,
+    }),
+    getAuthMe: async () => {
+      throw new Error("should not call getAuthMe when /v1/users/me succeeds");
+    },
+  });
+  assert.equal(adminUser?.isAdmin, true);
+
+  // Un-onboarded platform admin (404 on /v1/users/me) resolves isAdmin=true from /auth/me.
+  const unonboardedAdmin = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => {
+      throw new ControlPlaneApiError(404, "user not found");
+    },
+    getAuthMe: async () => ({
+      authenticated: true,
+      caller: { subject: "okta|admin", email: "admin@example.com" },
+      isAdmin: true,
+    }),
+  });
+  assert.equal(unonboardedAdmin?.isAdmin, true);
+  assert.equal(unonboardedAdmin?.email, "admin@example.com");
+
+  // Un-onboarded user when /auth/me is unavailable (404) fails closed to null.
+  const notOnboarded = await fetchCurrentUserForQuery({
+    getCurrentUser: async () => {
+      throw new ControlPlaneApiError(404, "not found");
+    },
+    getAuthMe: async () => {
+      throw new ControlPlaneApiError(404, "not found");
+    },
+  });
+  assert.equal(notOnboarded, null);
+
+  await assert.rejects(
+    () =>
+      fetchCurrentUserForQuery({
+        getCurrentUser: async () => {
+          throw new SessionExpiredError();
+        },
+        getAuthMe: async () => ({ authenticated: false, caller: { subject: "" } }),
+      }),
+    SessionExpiredError
+  );
+
+  await assert.rejects(
+    () =>
+      fetchCurrentUserForQuery({
+        getCurrentUser: async () => {
+          throw new ControlPlaneApiError(404, "not found");
+        },
+        getAuthMe: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
+});
+
+test("v1.5 Presets, Health, and Admin fetchers never swallow 401 or 403 into demo fixtures", async () => {
+  await assert.rejects(
+    () =>
+      fetchPresetsForQuery({
+        listPresets: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
+
+  await assert.rejects(
+    () =>
+      fetchActivitySummaryForQuery({
+        getActivitySummary: async () => {
+          throw new ControlPlaneApiError(500, "Internal Server Error");
+        },
+      }),
+    (err: unknown) => err instanceof ControlPlaneApiError && err.status === 500
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAdminTeamsForQuery({
+        listAdminTeams: async () => {
+          throw new ControlPlaneApiError(403, "Forbidden");
+        },
+      }),
+    (err: unknown) => err instanceof ControlPlaneApiError && err.status === 403
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAdminUsersForQuery({
+        listAdminUsers: async () => {
+          throw new SessionExpiredError();
+        },
+      }),
+    SessionExpiredError
+  );
 });

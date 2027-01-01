@@ -33,6 +33,7 @@ import type { ThemePreference } from "./components/SettingsView.tsx";
 import { WhyInspector } from "./components/WhyInspector.tsx";
 import {
   retryAuthQueries,
+  useCurrentUserQuery,
   useSandboxesQuery,
   useSandboxMutations,
   useUserMeQuery,
@@ -56,6 +57,15 @@ const OnboardingView = lazy(() =>
 );
 const SettingsView = lazy(() =>
   import("./components/SettingsView.tsx").then((m) => ({ default: m.SettingsView }))
+);
+const PresetsView = lazy(() =>
+  import("./components/PresetsView.tsx").then((m) => ({ default: m.PresetsView }))
+);
+const HealthView = lazy(() =>
+  import("./components/HealthView.tsx").then((m) => ({ default: m.HealthView }))
+);
+const AdminTeamsView = lazy(() =>
+  import("./components/AdminTeamsView.tsx").then((m) => ({ default: m.AdminTeamsView }))
 );
 
 type PhaseFilter = "all" | "idle" | VisualPhase;
@@ -86,6 +96,12 @@ export function App() {
   } = useSandboxesQuery(localSandboxes);
   const { suspendMutation, resumeMutation, deleteMutation, invalidateSandboxes } =
     useSandboxMutations(markSessionExpired);
+  const {
+    user: currentUser,
+    isAdmin: liveIsAdmin,
+    isLoading: isCurrentUserLoading,
+  } = useCurrentUserQuery(dataMode === "live" && !sessionExpired, markSessionExpired);
+  const showAdminSidebarItem = dataMode !== "live" || liveIsAdmin;
   const { user: liveUser, isLoading: isUserLoading } = useUserMeQuery(
     dataMode === "live" && !sessionExpired,
     markSessionExpired
@@ -484,7 +500,7 @@ export function App() {
             className="hidden h-8 cursor-pointer items-center rounded-md border border-border bg-surface-chrome px-2.5 text-xs font-medium text-foreground hover:bg-muted sm:inline-flex"
           >
             {dataMode === "live"
-              ? liveUser?.email || liveUser?.subject || "Account"
+              ? liveUser?.email || currentUser?.email || liveUser?.subject || "Account"
               : "alex@company.com"}
           </button>
           <button
@@ -648,23 +664,51 @@ export function App() {
             <div className="my-2 h-px bg-border" aria-hidden="true" />
 
             {[
-              { label: "Presets", Icon: Layers },
-              { label: "Activity & Health", Icon: Activity },
-              { label: "Teams (Admin)", Icon: Shield },
-            ].map(({ label, Icon }) => (
-              <button
-                key={label}
-                type="button"
-                onClick={() => notify(`${label} route awaits v1.5 control-plane RPCs`)}
-                title={label}
-                className={`flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground ${
-                  sidebarExpanded ? "justify-start" : "justify-center"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className={sidebarExpanded ? "inline" : "sr-only"}>{label}</span>
-              </button>
-            ))}
+              {
+                id: "presets",
+                label: "Presets",
+                Icon: Layers,
+                go: () => navigate({ view: "presets" }),
+                active: route.view === "presets",
+                visible: true,
+              },
+              {
+                id: "health",
+                label: "Activity & Health",
+                Icon: Activity,
+                go: () => navigate({ view: "health" }),
+                active: route.view === "health",
+                visible: true,
+              },
+              {
+                id: "admin-teams",
+                label: dataMode === "live" ? "Teams (Admin)" : "Teams (Admin Preview)",
+                Icon: Shield,
+                go: () => navigate({ view: "admin-teams" }),
+                active: route.view === "admin-teams",
+                visible: showAdminSidebarItem,
+              },
+            ]
+              .filter((item) => item.visible)
+              .map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={item.go}
+                  aria-current={item.active ? "page" : undefined}
+                  title={item.label}
+                  className={`flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] font-medium ${
+                    sidebarExpanded ? "justify-start" : "justify-center"
+                  } ${
+                    item.active
+                      ? "bg-card text-foreground shadow-[inset_0_0_0_1px_var(--af-border)]"
+                      : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                  }`}
+                >
+                  <item.Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className={sidebarExpanded ? "inline" : "sr-only"}>{item.label}</span>
+                </button>
+              ))}
           </div>
         </nav>
 
@@ -741,6 +785,29 @@ export function App() {
                   notify(`Theme set to ${pref}`);
                 }}
                 onOpenOnboarding={() => navigate({ view: "onboarding" })}
+                onNotify={notify}
+              />
+            ) : route.view === "presets" ? (
+              <PresetsView
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
+                onNotify={notify}
+              />
+            ) : route.view === "health" ? (
+              <HealthView
+                dataMode={dataMode}
+                onSessionExpired={markSessionExpired}
+                onNotify={notify}
+              />
+            ) : route.view === "admin-teams" ? (
+              <AdminTeamsView
+                dataMode={dataMode}
+                isAdmin={liveIsAdmin}
+                isAdminLoading={isCurrentUserLoading}
+                onSessionExpired={markSessionExpired}
+                onOpenSandbox={(namespace, sandboxId) =>
+                  navigate({ view: "chat", namespace, sandboxId })
+                }
                 onNotify={notify}
               />
             ) : (

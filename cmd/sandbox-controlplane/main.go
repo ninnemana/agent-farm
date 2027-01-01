@@ -810,6 +810,201 @@ func NewHandlerWithOptions(svc *controlplane.Service, auth Authenticator, opts H
 		_ = rc.Flush()
 	}))
 
+	// v1.5 PresetService routes.
+	mux.Handle("GET /v1/presets", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		presets, err := svc.ListPresets(r.Context(), caller, r.URL.Query().Get("kind"), r.URL.Query().Get("scope"))
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"presets": presets})
+	}))
+
+	mux.Handle("GET /v1/presets/{id}", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		preset, err := svc.GetPreset(r.Context(), caller, r.PathValue("id"))
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"preset": preset})
+	}))
+
+	mux.Handle("POST /v1/presets", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.CreatePresetRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		preset, err := svc.CreatePreset(r.Context(), caller, req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"preset": preset})
+	}))
+
+	mux.Handle("PUT /v1/presets/{id}", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		var req controlplane.UpdatePresetRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		preset, err := svc.UpdatePreset(r.Context(), caller, r.PathValue("id"), req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"preset": preset})
+	}))
+
+	mux.Handle("DELETE /v1/presets/{id}", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if err := svc.DeletePreset(r.Context(), caller, r.PathValue("id")); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	}))
+
+	// v1.5 HealthService routes.
+	mux.Handle("GET /v1/health/activity", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		summary, err := svc.GetActivitySummary(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	}))
+
+	mux.Handle("GET /v1/health/requests/{id}", protect(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		resp, err := svc.LookupRequestID(r.Context(), caller, r.PathValue("id"))
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	// v1.5 Admin routes (fail-closed behind auth + CSRF + Service.IsAdmin).
+	protectAdmin := func(fn http.HandlerFunc) http.Handler {
+		return protect(func(w http.ResponseWriter, r *http.Request) {
+			caller, ok := CallerFromContext(r.Context())
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if svc == nil || !svc.IsAdmin(caller) {
+				writeJSONError(w, http.StatusForbidden, "permission denied: platform admin group membership required")
+				return
+			}
+			fn(w, r)
+		})
+	}
+
+	mux.Handle("GET /v1/admin/teams", protectAdmin(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := CallerFromContext(r.Context())
+		teams, err := svc.ListTeams(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"teams": teams})
+	}))
+
+	mux.Handle("PUT /v1/admin/teams/{name}", protectAdmin(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := CallerFromContext(r.Context())
+		var req controlplane.UpdateTeamRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		team, err := svc.UpdateTeam(r.Context(), caller, r.PathValue("name"), req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"team": team})
+	}))
+
+	mux.Handle("GET /v1/admin/users", protectAdmin(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := CallerFromContext(r.Context())
+		users, err := svc.ListUsers(r.Context(), caller)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	}))
+
+	mux.Handle("DELETE /v1/admin/users/{namespace}", protectAdmin(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := CallerFromContext(r.Context())
+		var dryRun bool
+		switch strings.TrimSpace(r.URL.Query().Get("dryRun")) {
+		case "", "false":
+			dryRun = false
+		case "true":
+			dryRun = true
+		default:
+			writeServiceError(w, fmt.Errorf("%w: dryRun must be true or false", controlplane.ErrInvalidArgument))
+			return
+		}
+		resp, err := svc.DeleteUser(r.Context(), caller, r.PathValue("namespace"), dryRun)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.Handle("POST /v1/admin/users/{namespace}/force-delete", protectAdmin(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := CallerFromContext(r.Context())
+		var req controlplane.ForceDeleteUserRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		resp, err := svc.ForceDeleteUser(r.Context(), caller, r.PathValue("namespace"), req.AcknowledgeOrphans)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
 	if opts.BFFHandler != nil {
 		mux.HandleFunc("GET /auth/login", opts.BFFHandler.HandleLogin)
 		mux.HandleFunc("GET /auth/callback", opts.BFFHandler.HandleCallback)
@@ -960,6 +1155,7 @@ type bffOptions struct {
 	allowInsecureCookies bool
 	allowInsecureHTTP    bool
 	httpClient           *http.Client
+	isAdmin              func(controlplane.Caller) bool
 }
 
 func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager, *controlplane.BFFHandler, error) {
@@ -1036,6 +1232,7 @@ func buildBFF(opts bffOptions, auth Authenticator) (*controlplane.SessionManager
 		HTTPClient:                    opts.httpClient,
 		AllowInsecureHTTP:             opts.allowInsecureHTTP,
 		AllowInsecureLoopbackRedirect: opts.allowInsecureCookies,
+		IsAdmin:                       opts.isAdmin,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1177,6 +1374,17 @@ func publishRouterKeys(ctx context.Context, k8sClient client.Client, minter *con
 	return publisher.Publish(ctx, ring)
 }
 
+func parseCommaList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func validateOrphanSweeperConfig(interval, gracePeriod time.Duration) error {
 	if interval <= 0 {
 		return errors.New("--orphan-sweep-interval must be positive")
@@ -1216,6 +1424,8 @@ func main() {
 	bffRedirectURL := flag.String("bff-redirect-url", "", "OIDC callback URL (e.g. https://agentfarm.example.com/auth/callback) for browser BFF login")
 	bffSessionSecretFile := flag.String("bff-session-secret-file", "", "Path to >=32-byte secret file used to encrypt BFF session cookies")
 	allowInsecureCookies := flag.Bool("allow-insecure-cookies", false, "Allow non-Secure BFF session/CSRF cookies and loopback http:// --bff-redirect-url (non-production local HTTP only)")
+	adminGroups := flag.String("admin-groups", "", "Comma-separated OIDC/Kubernetes group names granted platform admin access (/v1/admin/*); empty fails closed")
+	otelTraceURLTemplate := flag.String("otel-trace-url-template", "", "Optional OpenTelemetry trace URL template containing {requestID} for /v1/health/requests/{id}")
 	conversationsDriver := flag.String("conversations-driver", "pgx", "database/sql driver name for Postgres sandbox conversation storage")
 	conversationsDSNFile := flag.String("conversations-dsn-file", "", "Optional path to file containing PostgreSQL DSN for persistent sandbox chat history")
 	mcpSecretsBackend := flag.String("mcp-secrets-backend", "", "Optional MCP credentials backend (\"kube\" or \"http\")")
@@ -1321,20 +1531,6 @@ func main() {
 		)
 	}
 
-	sessions, bffHandler, err := buildBFF(bffOptions{
-		oktaIssuer:           *oktaIssuer,
-		oktaGroupsClaim:      *oktaGroupsClaim,
-		clientID:             *bffClientID,
-		clientSecretFile:     *bffClientSecretFile,
-		redirectURL:          *bffRedirectURL,
-		sessionSecretFile:    *bffSessionSecretFile,
-		allowInsecureCookies: *allowInsecureCookies,
-	}, auth)
-	if err != nil {
-		logger.Error(err, "Initialize BFF session/OIDC handler")
-		os.Exit(1)
-	}
-
 	var openUISystemPrompt string
 	if strings.TrimSpace(*openUIPromptFile) != "" {
 		promptBytes, err := os.ReadFile(*openUIPromptFile)
@@ -1366,12 +1562,30 @@ func main() {
 	}
 
 	svc := &controlplane.Service{
-		Client:             k8sClient,
-		Minter:             minter,
-		RouterBaseURL:      strings.TrimSpace(*routerBaseURL),
-		ConversationStore:  convStore,
-		OpenUISystemPrompt: openUISystemPrompt,
-		SecretsWriter:      secretsWriter,
+		Client:               k8sClient,
+		Minter:               minter,
+		RouterBaseURL:        strings.TrimSpace(*routerBaseURL),
+		ConversationStore:    convStore,
+		OpenUISystemPrompt:   openUISystemPrompt,
+		SecretsWriter:        secretsWriter,
+		PresetStore:          controlplane.NewMemoryPresetStore(openUISystemPrompt),
+		AdminGroups:          parseCommaList(*adminGroups),
+		OTelTraceURLTemplate: strings.TrimSpace(*otelTraceURLTemplate),
+	}
+
+	sessions, bffHandler, err := buildBFF(bffOptions{
+		oktaIssuer:           *oktaIssuer,
+		oktaGroupsClaim:      *oktaGroupsClaim,
+		clientID:             *bffClientID,
+		clientSecretFile:     *bffClientSecretFile,
+		redirectURL:          *bffRedirectURL,
+		sessionSecretFile:    *bffSessionSecretFile,
+		allowInsecureCookies: *allowInsecureCookies,
+		isAdmin:              svc.IsAdmin,
+	}, auth)
+	if err != nil {
+		logger.Error(err, "Initialize BFF session/OIDC handler")
+		os.Exit(1)
 	}
 	if strings.TrimSpace(*gatewayURL) != "" {
 		svc.ChatStreamer = &controlplane.HTTPChatStreamer{

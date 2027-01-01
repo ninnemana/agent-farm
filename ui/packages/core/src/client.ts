@@ -190,6 +190,135 @@ export interface StreamChatOptions {
   onChunk: (text: string) => void;
 }
 
+export type PresetKind = "persona" | "skill" | "guardrail";
+export type PresetScope = "personal" | "team" | "builtin";
+
+export interface PresetSummary {
+  id: string;
+  kind: PresetKind;
+  name: string;
+  description: string;
+  scope: PresetScope;
+  owner?: string;
+  team?: string;
+  builtIn?: boolean;
+  updatedAt: string;
+}
+
+export interface PresetDetail extends PresetSummary {
+  content: string;
+}
+
+export interface CreatePresetInput {
+  kind: PresetKind;
+  name: string;
+  description?: string;
+  scope?: "personal" | "team";
+  content: string;
+}
+
+export type UpdatePresetInput = CreatePresetInput;
+
+export interface QuotaSummary {
+  used: number;
+  active: number;
+  terminating: number;
+  limit: number;
+}
+
+export interface StuckDependencySummary {
+  dependency: string;
+  count: number;
+}
+
+export interface ReconcileEvent {
+  timestamp: string;
+  namespace: string;
+  sandboxName: string;
+  reason: string;
+  message: string;
+  requestID?: string;
+  source: string;
+}
+
+export interface ActivitySummaryResponse {
+  scope: string;
+  quota: QuotaSummary;
+  stuckDependencies: StuckDependencySummary[];
+  events: ReconcileEvent[];
+  generatedAt: string;
+}
+
+export interface RequestLookupResponse {
+  requestID: string;
+  otelTraceURL?: string;
+  events: ReconcileEvent[];
+}
+
+export interface TeamSummary {
+  name: string;
+  members: string[];
+  leadGroups: string[];
+  budgetNotes?: string;
+  updatedAt?: string;
+}
+
+export interface UpdateTeamInput {
+  members: string[];
+  leadGroups: string[];
+  budgetNotes?: string;
+}
+
+export interface AdminUserSummary {
+  name: string;
+  email: string;
+  displayName?: string;
+  team?: string;
+  namespace: string;
+  conditions?: BackendConditionSummary[];
+  activeSandboxes: number;
+  terminatingSandboxes: number;
+  terminatingSeconds: number;
+  blockingKennels?: string[];
+  blockingFinalizers?: string[];
+}
+
+export interface DeleteUserResponse {
+  status: string;
+  namespace: string;
+  impactedResources: string[];
+}
+
+export interface ForceDeleteUserResponse {
+  status: string;
+  namespace: string;
+  orphanedResources: string[];
+  auditEventRef: string;
+}
+
+export interface CurrentUserResponse {
+  name: string;
+  namespace: string;
+  subject: string;
+  email: string;
+  team?: string;
+  displayName?: string;
+  conditions?: BackendConditionSummary[];
+  isAdmin: boolean;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  caller: {
+    subject: string;
+    email?: string;
+    team?: string;
+    displayName?: string;
+    groups?: string[];
+  };
+  isAdmin?: boolean;
+}
+
 function isBackendSandboxSummary(value: BackendSandboxSummary | Sandbox): value is BackendSandboxSummary {
   return !("id" in value) && "name" in value;
 }
@@ -497,6 +626,7 @@ export class ControlPlaneClient {
         repoURL: input.repoURL || undefined,
         gitRef: input.gitRef || undefined,
         mcpServerNames: input.mcpServerNames?.length ? input.mcpServerNames : undefined,
+        presets: input.presets?.length ? input.presets : undefined,
         failedPodPolicy: input.failedPodPolicy || undefined,
         deletionPolicy: input.deletionPolicy || undefined,
         shutdownTime: input.shutdownTime || undefined,
@@ -545,6 +675,102 @@ export class ControlPlaneClient {
       method: "POST",
       body: JSON.stringify(params),
     });
+  }
+
+  getCurrentUser(): Promise<CurrentUserResponse> {
+    return this.request("/v1/users/me", { method: "GET" });
+  }
+
+  getAuthMe(): Promise<AuthMeResponse> {
+    return this.request("/auth/me", { method: "GET" });
+  }
+
+  listPresets(filters?: {
+    kind?: PresetKind;
+    scope?: PresetScope;
+  }): Promise<{ presets: PresetSummary[] }> {
+    const params = new URLSearchParams();
+    if (filters?.kind) params.set("kind", filters.kind);
+    if (filters?.scope) params.set("scope", filters.scope);
+    const qs = params.toString();
+    return this.request(`/v1/presets${qs ? `?${qs}` : ""}`, { method: "GET" });
+  }
+
+  getPreset(id: string): Promise<{ preset: PresetDetail }> {
+    return this.request(`/v1/presets/${encodeURIComponent(id)}`, { method: "GET" });
+  }
+
+  createPreset(input: CreatePresetInput): Promise<{ preset: PresetDetail }> {
+    return this.request("/v1/presets", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  updatePreset(id: string, input: UpdatePresetInput): Promise<{ preset: PresetDetail }> {
+    return this.request(`/v1/presets/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  deletePreset(id: string): Promise<{ status: string }> {
+    return this.request(`/v1/presets/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  getActivitySummary(): Promise<ActivitySummaryResponse> {
+    return this.request("/v1/health/activity", { method: "GET" });
+  }
+
+  lookupRequestID(requestID: string): Promise<RequestLookupResponse> {
+    return this.request(`/v1/health/requests/${encodeURIComponent(requestID)}`, {
+      method: "GET",
+    });
+  }
+
+  listAdminTeams(): Promise<{ teams: TeamSummary[] }> {
+    return this.request("/v1/admin/teams", { method: "GET" });
+  }
+
+  updateAdminTeam(name: string, input: UpdateTeamInput): Promise<{ team: TeamSummary }> {
+    return this.request(`/v1/admin/teams/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  listAdminUsers(): Promise<{ users: AdminUserSummary[] }> {
+    return this.request("/v1/admin/users", { method: "GET" });
+  }
+
+  deleteAdminUser(
+    namespace: string,
+    options?: { dryRun?: boolean }
+  ): Promise<DeleteUserResponse> {
+    const params = new URLSearchParams();
+    if (options?.dryRun !== undefined) {
+      params.set("dryRun", options.dryRun ? "true" : "false");
+    }
+    const qs = params.toString();
+    return this.request(
+      `/v1/admin/users/${encodeURIComponent(namespace)}${qs ? `?${qs}` : ""}`,
+      { method: "DELETE" }
+    );
+  }
+
+  forceDeleteAdminUser(
+    namespace: string,
+    acknowledgeOrphans: boolean
+  ): Promise<ForceDeleteUserResponse> {
+    return this.request(
+      `/v1/admin/users/${encodeURIComponent(namespace)}/force-delete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ acknowledgeOrphans }),
+      }
+    );
   }
 
   async streamChat(

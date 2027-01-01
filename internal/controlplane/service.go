@@ -57,6 +57,14 @@ type Service struct {
 	OpenUISystemPrompt string
 	// SecretsWriter writes per-user MCP credential payloads into an external secret backend.
 	SecretsWriter SecretsWriter
+	// PresetStore persists personal, team, and built-in presets (Personas, Skills, Guardrails).
+	PresetStore PresetStore
+	// AdminGroups lists OIDC/Kubernetes group names granted platform admin access (/v1/admin/*).
+	// Empty slice fails closed (no caller is treated as admin).
+	AdminGroups []string
+	// OTelTraceURLTemplate is an optional URL template containing "{requestID}" used to construct
+	// external OpenTelemetry trace link-outs in HealthService.LookupRequestID.
+	OTelTraceURLTemplate string
 }
 
 func (s *Service) sandboxBrowserURL(namespace, kennelName string) string {
@@ -154,6 +162,7 @@ type GetUserResponse struct {
 	Team        string             `json:"team,omitempty"`
 	DisplayName string             `json:"displayName,omitempty"`
 	Conditions  []ConditionSummary `json:"conditions,omitempty"`
+	IsAdmin     bool               `json:"isAdmin"`
 }
 
 // GetUser returns the cluster-scoped User CR for caller.
@@ -189,6 +198,7 @@ func (s *Service) GetUser(ctx context.Context, caller Caller) (*GetUserResponse,
 		Team:        user.Spec.Team,
 		DisplayName: user.Spec.DisplayName,
 		Conditions:  conditionsToSummary(user.Status.Conditions),
+		IsAdmin:     s.IsAdmin(caller),
 	}, nil
 }
 

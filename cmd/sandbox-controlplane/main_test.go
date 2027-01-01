@@ -1906,6 +1906,219 @@ func TestBuildBFF_OktaSplitAudience(t *testing.T) {
 	})
 }
 
+func TestPresetsHealthAndAdminRoutes_HTTP(t *testing.T) {
+	alice := controlplane.Caller{Subject: "okta|alice", Email: "alice@example.com", Team: "platform"}
+	admin := controlplane.Caller{Subject: "okta|admin", Email: "admin@example.com", Team: "platform", Groups: []string{"platform-admins"}}
+	aliceNS := identity.NamespaceForSubject(alice.Subject)
+	adminNS := identity.NamespaceForSubject(admin.Subject)
+
+	teamCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "team-platform",
+			Namespace: controlplane.AdminSystemNamespace,
+			Labels:    map[string]string{controlplane.TeamResourceLabelKey: controlplane.TeamResourceLabelValue},
+		},
+		Data: map[string]string{
+			"name":        "platform",
+			"members":     `["alice@example.com"]`,
+			"leadGroups":  `["team-leads:platform"]`,
+			"budgetNotes": "5 sandboxes/user",
+		},
+	}
+	userAlice := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: aliceNS},
+		Spec:       agentfarmv1alpha1.UserSpec{Subject: alice.Subject, Email: alice.Email, Team: "platform"},
+		Status:     agentfarmv1alpha1.UserStatus{Namespace: aliceNS},
+	}
+	userAdmin := &agentfarmv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: adminNS},
+		Spec:       agentfarmv1alpha1.UserSpec{Subject: admin.Subject, Email: admin.Email, Team: "platform"},
+		Status:     agentfarmv1alpha1.UserStatus{Namespace: adminNS},
+	}
+	kennelAlice := &agentfarmv1alpha1.Kennel{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments-api", Namespace: aliceNS},
+		Spec:       agentfarmv1alpha1.KennelSpec{Profile: "terminal", Owner: alice.Subject, RequestID: "req_http_1"},
+		Status: agentfarmv1alpha1.KennelStatus{
+			Phase: agentfarmv1alpha1.KennelPhaseReady,
+			Conditions: []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: "SandboxReady", Message: "ready", LastTransitionTime: metav1.Now()},
+			},
+		},
+	}
+
+	svc := newTestControlPlaneService(t, teamCM, userAlice, userAdmin, kennelAlice)
+	svc.PresetStore = controlplane.NewMemoryPresetStore("OpenUI prompt")
+	svc.OTelTraceURLTemplate = "https://otel.example.com/traces/{requestID}"
+
+	auth, err := NewStaticTokenAuthenticator(map[string]controlplane.Caller{
+		"alice-tok": alice,
+		"admin-tok": admin,
+	})
+	if err != nil {
+		t.Fatalf("NewStaticTokenAuthenticator: %v", err)
+	}
+
+	// 1. Fail closed when AdminGroups is empty even for a caller carrying platform-admins group.
+	hEmptyAdmin := NewHandler(svc, auth)
+	req := httptest.NewRequest(http.MethodGet, "/v1/admin/teams", nil)
+	req.Header.Set("Authorization", "Bearer admin-tok")
+	rec := httptest.NewRecorder()
+	hEmptyAdmin.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /v1/admin/teams with empty AdminGroups = %d, want 403", rec.Code)
+	}
+
+	// Configure AdminGroups and test full surface.
+	svc.AdminGroups = []string{"platform-admins"}
+	h := NewHandler(svc, auth)
+
+	// 2. GET /v1/users/me reports isAdmin accurately.
+	meAlice := httptest.NewRequest(http.MethodGet, "/v1/users/me", nil)
+	meAlice.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, meAlice)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"isAdmin":false`) {
+		t.Fatalf("alice /v1/users/me = %d %s, want 200 with isAdmin:false", rec.Code, rec.Body.String())
+	}
+
+	meAdmin := httptest.NewRequest(http.MethodGet, "/v1/users/me", nil)
+	meAdmin.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, meAdmin)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"isAdmin":true`) {
+		t.Fatalf("admin /v1/users/me = %d %s, want 200 with isAdmin:true", rec.Code, rec.Body.String())
+	}
+
+	// 3. Presets CRUD + read-only built-in rejection.
+	createPresetReq := httptest.NewRequest(http.MethodPost, "/v1/presets", strings.NewReader(`{"kind":"skill","name":"Go Tests","description":"Run go test -race","scope":"personal","content":"Always run go test -race"}`))
+	createPresetReq.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, createPresetReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/presets = %d %s", rec.Code, rec.Body.String())
+	}
+	var createdPreset struct {
+		Preset controlplane.PresetDetail `json:"preset"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdPreset); err != nil {
+		t.Fatalf("decode created preset: %v", err)
+	}
+	if createdPreset.Preset.ID == "" {
+		t.Fatalf("expected non-empty preset ID")
+	}
+
+	delBuiltin := httptest.NewRequest(http.MethodDelete, "/v1/presets/"+controlplane.BuiltinOpenUIPresetID, nil)
+	delBuiltin.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, delBuiltin)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("DELETE builtin preset = %d, want 403", rec.Code)
+	}
+
+	updatePreset := httptest.NewRequest(http.MethodPut, "/v1/presets/"+createdPreset.Preset.ID, strings.NewReader(`{"kind":"skill","name":"Go Race Tests","description":"Updated","scope":"personal","content":"Run go test -race -count=1"}`))
+	updatePreset.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, updatePreset)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /v1/presets/{id} = %d %s", rec.Code, rec.Body.String())
+	}
+
+	delPreset := httptest.NewRequest(http.MethodDelete, "/v1/presets/"+createdPreset.Preset.ID, nil)
+	delPreset.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, delPreset)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/presets/{id} = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Health activity + requestID lookup.
+	actReq := httptest.NewRequest(http.MethodGet, "/v1/health/activity", nil)
+	actReq.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, actReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"scope":"namespace"`) {
+		t.Fatalf("GET /v1/health/activity = %d %s", rec.Code, rec.Body.String())
+	}
+
+	lookupReq := httptest.NewRequest(http.MethodGet, "/v1/health/requests/req_http_1", nil)
+	lookupReq.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, lookupReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `https://otel.example.com/traces/req_http_1`) {
+		t.Fatalf("GET /v1/health/requests/req_http_1 = %d %s", rec.Code, rec.Body.String())
+	}
+
+	badLookup := httptest.NewRequest(http.MethodGet, "/v1/health/requests/bad%20id", nil)
+	badLookup.Header.Set("Authorization", "Bearer alice-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badLookup)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad requestID lookup = %d, want 400", rec.Code)
+	}
+
+	// 5. Admin routes: non-admin denied (403), admin allowed.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/admin/teams", ""},
+		{http.MethodPut, "/v1/admin/teams/platform", `{"members":[],"leadGroups":[]}`},
+		{http.MethodGet, "/v1/admin/users", ""},
+		{http.MethodDelete, "/v1/admin/users/" + aliceNS + "?dryRun=true", ""},
+		{http.MethodPost, "/v1/admin/users/" + aliceNS + "/force-delete", `{"acknowledgeOrphans":true}`},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer alice-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("non-admin %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Admin happy paths.
+	putTeam := httptest.NewRequest(http.MethodPut, "/v1/admin/teams/platform", strings.NewReader(`{"members":["alice@example.com","bob@example.com"],"leadGroups":["team-leads:platform"],"budgetNotes":"updated"}`))
+	putTeam.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, putTeam)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /v1/admin/teams/platform = %d %s", rec.Code, rec.Body.String())
+	}
+
+	listUsers := httptest.NewRequest(http.MethodGet, "/v1/admin/users", nil)
+	listUsers.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, listUsers)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), alice.Email) {
+		t.Fatalf("GET /v1/admin/users = %d %s", rec.Code, rec.Body.String())
+	}
+
+	dryDel := httptest.NewRequest(http.MethodDelete, "/v1/admin/users/"+aliceNS+"?dryRun=true", nil)
+	dryDel.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, dryDel)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"dry-run"`) {
+		t.Fatalf("DELETE dryRun /v1/admin/users = %d %s", rec.Code, rec.Body.String())
+	}
+
+	forceNoAck := httptest.NewRequest(http.MethodPost, "/v1/admin/users/"+aliceNS+"/force-delete", strings.NewReader(`{"acknowledgeOrphans":false}`))
+	forceNoAck.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, forceNoAck)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("force-delete without ack = %d, want 400", rec.Code)
+	}
+
+	forceAck := httptest.NewRequest(http.MethodPost, "/v1/admin/users/"+aliceNS+"/force-delete", strings.NewReader(`{"acknowledgeOrphans":true}`))
+	forceAck.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, forceAck)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"force-deleting"`) {
+		t.Fatalf("force-delete with ack = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestBuildConversationStore(t *testing.T) {
 	// Empty dsnFile defaults to MemoryConversationStore with nil closer.
 	store, closer, err := buildConversationStore("pgx", "")

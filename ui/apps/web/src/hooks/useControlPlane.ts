@@ -6,9 +6,14 @@ import {
   isOfflineFallbackError,
   normalizeKennelPhase,
   SessionExpiredError,
+  type ActivitySummaryResponse,
+  type AdminUserSummary,
   type ApiKeySummary,
+  type CurrentUserResponse,
+  type PresetSummary,
   type ProfileSummary,
   type Sandbox,
+  type TeamSummary,
   type UserMeResponse,
 } from "@agent-farm/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -111,6 +116,48 @@ export async function fetchApiKeysForQuery(
   return res.keys ?? [];
 }
 
+export async function fetchCurrentUserForQuery(
+  client: Pick<ControlPlaneClient, "getCurrentUser" | "getAuthMe"> = controlPlaneClient
+): Promise<CurrentUserResponse | null> {
+  try {
+    return await client.getCurrentUser();
+  } catch (err) {
+    if (err instanceof SessionExpiredError) throw err;
+    // User not yet onboarded (404): fall back to /auth/me so authenticated platform admins
+    // without a User CR still resolve isAdmin cleanly.
+    if (err instanceof ControlPlaneApiError && err.status === 404) {
+      try {
+        const me = await client.getAuthMe();
+        if (!me?.authenticated || !me.caller?.subject) {
+          return null;
+        }
+        return {
+          name: "",
+          namespace: "",
+          subject: me.caller.subject,
+          email: me.caller.email ?? "",
+          team: me.caller.team,
+          displayName: me.caller.displayName,
+          isAdmin: Boolean(me.isAdmin),
+        };
+      } catch (meErr) {
+        if (meErr instanceof SessionExpiredError) throw meErr;
+        if (
+          (meErr instanceof ControlPlaneApiError && meErr.status === 404) ||
+          isOfflineFallbackError(meErr)
+        ) {
+          return null;
+        }
+        throw meErr;
+      }
+    }
+    if (isOfflineFallbackError(err)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 export interface UserMeQueryResult {
   onboarded: boolean;
   user: UserMeResponse | null;
@@ -138,6 +185,33 @@ export function shouldPollUserMe(result: UserMeQueryResult | undefined): boolean
   const ready = conditions.find((c) => c.type === "Ready");
   if (ready?.reason === "NamespaceTerminating") return false;
   return ready?.status !== "True";
+}
+
+export async function fetchPresetsForQuery(
+  client: Pick<ControlPlaneClient, "listPresets"> = controlPlaneClient
+): Promise<PresetSummary[]> {
+  const res = await client.listPresets();
+  return res.presets ?? [];
+}
+
+export async function fetchActivitySummaryForQuery(
+  client: Pick<ControlPlaneClient, "getActivitySummary"> = controlPlaneClient
+): Promise<ActivitySummaryResponse> {
+  return client.getActivitySummary();
+}
+
+export async function fetchAdminTeamsForQuery(
+  client: Pick<ControlPlaneClient, "listAdminTeams"> = controlPlaneClient
+): Promise<TeamSummary[]> {
+  const res = await client.listAdminTeams();
+  return res.teams ?? [];
+}
+
+export async function fetchAdminUsersForQuery(
+  client: Pick<ControlPlaneClient, "listAdminUsers"> = controlPlaneClient
+): Promise<AdminUserSummary[]> {
+  const res = await client.listAdminUsers();
+  return res.users ?? [];
 }
 
 /**
@@ -313,6 +387,154 @@ export function useUserMeQuery(
     isFetching: enabled && query.isFetching,
     isError: enabled && query.isError,
     error: enabled ? query.error : null,
+    refetch: query.refetch,
+  };
+}
+
+export function useCurrentUserQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["current-user"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchCurrentUserForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    user: enabled ? (query.data ?? null) : null,
+    isAdmin: enabled ? Boolean(query.data?.isAdmin) : false,
+    isLoading: enabled && query.isLoading,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+export function usePresetsQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["presets"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchPresetsForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    presets: query.data,
+    isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+export function useActivitySummaryQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["health-activity"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchActivitySummaryForQuery(controlPlaneClient),
+    refetchIntervalInBackground: false,
+    refetchInterval: (q) => {
+      if (!enabled) return false;
+      if (q.state.error instanceof SessionExpiredError) return false;
+      if (
+        q.state.error instanceof ControlPlaneApiError &&
+        q.state.error.status >= 400 &&
+        q.state.error.status < 500
+      ) {
+        return false;
+      }
+      const data = q.state.data;
+      const hasStuck =
+        (data?.quota.terminating ?? 0) > 0 ||
+        (data?.stuckDependencies ?? []).some((d) => d.count > 0);
+      return hasStuck ? 5000 : 30000;
+    },
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    summary: query.data,
+    isLoading: enabled && query.isLoading,
+    isFetching: enabled && query.isFetching,
+    isError: enabled && query.isError,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+export function useAdminTeamsQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["admin-teams"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchAdminTeamsForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    teams: query.data,
+    isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+export function useAdminUsersQuery(
+  enabled: boolean,
+  onSessionExpired?: () => void
+) {
+  const query = useQuery({
+    queryKey: ["admin-users"],
+    enabled,
+    retry: shouldRetryQuery,
+    queryFn: () => fetchAdminUsersForQuery(controlPlaneClient),
+  });
+
+  useEffect(() => {
+    if (query.error instanceof SessionExpiredError) {
+      onSessionExpired?.();
+    }
+  }, [query.error, onSessionExpired]);
+
+  return {
+    users: query.data,
+    isLoading: enabled && query.isLoading,
+    isError: enabled && query.isError,
+    error: query.error,
     refetch: query.refetch,
   };
 }

@@ -357,6 +357,9 @@ type BFFConfig struct {
 	AllowInsecureHTTP             bool
 	AllowInsecureLoopbackRedirect bool
 	Now                           func() time.Time
+	// IsAdmin optionally reports whether an authenticated caller holds platform admin privileges
+	// for GET /auth/me. Nil fails closed (isAdmin=false).
+	IsAdmin func(Caller) bool
 }
 
 type bffDiscoveryDoc struct {
@@ -386,6 +389,7 @@ type BFFHandler struct {
 	idTokenVerifier       TokenVerifier
 	httpClient            *http.Client
 	now                   func() time.Time
+	isAdmin               func(Caller) bool
 }
 
 // NewBFFHandler validates cfg, performs OIDC discovery, and constructs a BFFHandler.
@@ -474,6 +478,7 @@ func NewBFFHandler(cfg BFFConfig) (*BFFHandler, error) {
 		idTokenVerifier:       idTokenVerifier,
 		httpClient:            httpClient,
 		now:                   nowFn,
+		isAdmin:               cfg.IsAdmin,
 	}, nil
 }
 
@@ -841,6 +846,13 @@ func (h *BFFHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	writeBFFJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
+func (h *BFFHandler) callerIsAdmin(caller Caller) bool {
+	if h == nil || h.isAdmin == nil {
+		return false
+	}
+	return h.isAdmin(caller)
+}
+
 // HandleMe reports the currently authenticated caller from Bearer auth or session cookie (GET /auth/me).
 func (h *BFFHandler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -867,6 +879,7 @@ func (h *BFFHandler) HandleMe(w http.ResponseWriter, r *http.Request) {
 		writeBFFJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
 			"caller":        caller,
+			"isAdmin":       h.callerIsAdmin(caller),
 		})
 		return
 	}
@@ -876,6 +889,7 @@ func (h *BFFHandler) HandleMe(w http.ResponseWriter, r *http.Request) {
 			writeBFFJSON(w, http.StatusOK, map[string]any{
 				"authenticated": true,
 				"caller":        caller,
+				"isAdmin":       h.callerIsAdmin(caller),
 			})
 			return
 		}
